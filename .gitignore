@@ -90,3 +90,6 @@ __pycache__/
 .home/
 .cache/
 .tools/
+
+# local gh CLI home used by CI wrapper scripts
+.gh-home/
