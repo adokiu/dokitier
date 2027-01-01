@@ -1427,9 +1427,11 @@ struct WithdrawnPeerInfoState {
     by_origin: bool,
 }
 
-// Tombstones declared by the origin itself (graceful leave) are authoritative:
-// peer ids are random per process, so this peer id can never legitimately come
-// back. Keep them as long as a dead RoutePeerInfo could otherwise linger.
+// Tombstones declared by the origin itself (graceful leave) are authoritative
+// for the version they cover. peer ids are persistent across restarts now, so
+// the same id legitimately comes back with a newer version; this long TTL only
+// keeps stale copies of the withdrawn incarnation out and must never delete a
+// newer row (see withdraw_peer_infos).
 const WITHDRAWN_PEER_INFO_ORIGIN_TTL: Duration = Duration::from_secs(3660);
 // Tombstones declared by neighbours (unreachable GC) may be produced by a mere
 // link flap, so they get a short TTL and are cleared early by self-claim (the
@@ -1873,8 +1875,13 @@ impl SyncedRouteInfo {
             }
 
             // Drop stored entries of the withdrawn peer, but only those the
-            // tombstone actually covers: a neighbour-declared tombstone must
-            // never delete a strictly newer incarnation of the peer. Tombstone
+            // tombstone actually covers: no tombstone, origin-declared ones
+            // included, may delete a strictly newer incarnation of the peer.
+            // peer ids are persistent across restarts (derived from the
+            // instance id), so an origin withdrawal only retires the
+            // incarnation/version it was issued for - the restarted peer comes
+            // back with the same id and a newer version, and that row must
+            // survive every relayed copy of the old tombstone. Tombstone
             // floors (not the deletion) are what keep flooded copies from
             // resurrecting older entries afterwards.
             let deleted = {
@@ -1882,8 +1889,8 @@ impl SyncedRouteInfo {
                 let mut conn_map = self.conn_map.write();
                 let info_v = peer_infos.get(&item.peer_id).map(|x| x.version);
                 let conn_v = conn_map.get(&item.peer_id).map(|x| x.version.get());
-                let keep_info = !item.by_origin && info_v.is_some_and(|v| v > item.peer_info_version);
-                let keep_conn = !item.by_origin && conn_v.is_some_and(|v| v > item.conn_info_version);
+                let keep_info = info_v.is_some_and(|v| v > item.peer_info_version);
+                let keep_conn = conn_v.is_some_and(|v| v > item.conn_info_version);
                 (
                     if keep_info { None } else { peer_infos.remove(&item.peer_id) },
                     if keep_conn { None } else { conn_map.remove(&item.peer_id) },
@@ -2218,10 +2225,18 @@ impl SyncedRouteInfo {
                 .get_mut(&route_info.peer_id)
                 .is_none_or(|old| route_info.version > old.version)
             {
-                self.raw_peer_infos
-                    .insert(route_info.peer_id, raw_route_info.clone());
-                guard.insert(route_info.peer_id, route_info);
+                let peer_id = route_info.peer_id;
+                self.raw_peer_infos.insert(peer_id, raw_route_info.clone());
+                guard.insert(peer_id, route_info);
                 need_inc_version = true;
+                // A row newer than the withdrawal floor supersedes it: the
+                // peer has claimed a new incarnation (possibly after the old
+                // row was already deleted, so no incarnation-change match was
+                // possible). Drop the tombstone here instead of waiting for
+                // it to age out; otherwise every relayed copy keeps deleting
+                // this live row for the whole tombstone TTL.
+                drop(guard);
+                self.withdrawn_peer_infos.write().remove(&peer_id);
             }
         }
         if need_inc_version {
@@ -7773,5 +7788,94 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    #[test]
+    fn origin_withdrawal_does_not_delete_a_newer_incarnation() {
+        let service = test_service_impl(1);
+        let synced = &service.synced_route_info;
+
+        // Old incarnation of peer 3.
+        synced.peer_infos.write().insert(
+            3,
+            RoutePeerInfo {
+                peer_id: 3,
+                version: 100,
+                peer_route_id: 10,
+                ..Default::default()
+            },
+        );
+        synced.conn_map.write().insert(
+            3,
+            RouteConnInfo {
+                connected_peers: BTreeSet::from([1]),
+                version: 100.into(),
+                last_update: SystemTime::now(),
+            },
+        );
+
+        // Graceful stop: the old instance withdraws itself with by_origin=true.
+        let withdrawal = WithdrawnPeerInfo {
+            peer_id: 3,
+            peer_info_version: 100,
+            conn_info_version: 100,
+            by_origin: true,
+        };
+        assert!(synced.withdraw_peer_infos(1, std::slice::from_ref(&withdrawal)));
+        assert!(!synced.peer_infos.read().contains_key(&3));
+        assert!(!synced.conn_map.read().contains_key(&3));
+
+        // Restart: same (instance-derived) peer id, new route id and a version
+        // above the tombstone floor. The old row is already gone, so
+        // update_peer_infos cannot take the incarnation-change branch.
+        let new_info = RoutePeerInfo {
+            peer_id: 3,
+            version: 200,
+            peer_route_id: 20,
+            ..Default::default()
+        };
+        synced
+            .update_peer_infos(
+                1,
+                1,
+                2,
+                std::slice::from_ref(&new_info),
+                &[raw_route_peer_info(&new_info)],
+            )
+            .unwrap();
+        assert_eq!(
+            synced.peer_infos.read().get(&3).map(|x| x.version),
+            Some(200)
+        );
+        assert!(!synced.withdrawn_peer_infos.read().contains_key(&3));
+
+        // The old origin tombstone keeps being relayed for its TTL. Replaying it
+        // must not delete the newer incarnation, older copies stay guarded.
+        assert!(!synced.withdraw_peer_infos(1, std::slice::from_ref(&withdrawal)));
+        assert_eq!(
+            synced.peer_infos.read().get(&3).map(|x| x.version),
+            Some(200)
+        );
+
+        let stale = RoutePeerInfo {
+            peer_id: 3,
+            version: 150,
+            peer_route_id: 30,
+            ..Default::default()
+        };
+        synced
+            .update_peer_infos(
+                1,
+                1,
+                2,
+                std::slice::from_ref(&stale),
+                &[raw_route_peer_info(&stale)],
+            )
+            .unwrap();
+        assert_eq!(
+            synced.peer_infos.read().get(&3).map(|x| x.version),
+            Some(200)
+        );
+        assert_eq!(synced.blocked_peer_info_floor(3, 99), Some(100));
     }
 }
