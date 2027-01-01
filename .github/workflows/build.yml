@@ -1,6 +1,7 @@
 name: build
 
-# Full-feature binaries for every supported platform/architecture.
+# Full-feature binaries for the supported CI targets:
+# Linux amd64/arm64/armv7 and Windows amd64.
 # Triggered by a version tag or manually (workflow_dispatch with a tag input).
 #
 # Release asset naming (standardized):
@@ -86,27 +87,11 @@ jobs:
             ext: ''
             zig: true
             upx: true
-          - os: ubuntu-latest
-            target: i686-unknown-linux-musl
-            platform: linux
-            arch: x86
-            ext: ''
-            zig: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows
             arch: amd64
             ext: .exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            platform: macos
-            arch: arm64
-            ext: ''
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            platform: macos
-            arch: amd64
-            ext: ''
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.allow_failure == true }}
     steps:
@@ -131,12 +116,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler libprotobuf-dev clang libclang-dev upx-ucl
-
-      - name: Install build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install protobuf
-          brew install upx || true
 
       - name: Install build dependencies (Windows)
         if: runner.os == 'Windows'
