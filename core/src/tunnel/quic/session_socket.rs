@@ -36,6 +36,7 @@ const MAX_RECEIVE_SEGMENTS: usize = 16;
 struct SendBatch {
     data: Bytes,
     segment_size: usize,
+    pending: Arc<()>,
 }
 type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
@@ -45,6 +46,9 @@ pub(crate) struct QuicUdpSessionSocket {
     local_addr: std::net::SocketAddr,
     peer_addr: std::net::SocketAddr,
     incoming: Mutex<Incoming>,
+    session: Arc<UdpSession>,
+    pending: Mutex<Arc<()>>,
+    tx_segments: usize,
     outgoing: Sender<SendBatch>,
     _send_task: AbortOnDropHandle<()>,
     _session_guard: Box<dyn Send + Sync>,
@@ -83,10 +87,7 @@ impl QuicUdpSessionSocket {
         let (send_error, error_rx) = oneshot::channel();
         // Poll the session ring from Quinn itself. The stream retains the pending
         // receive across polls, avoiding a second queue and a task wake per packet.
-        let incoming = stream::try_unfold(session.clone(), |session| async move {
-            let packet = session.recv_owned().await?;
-            Ok(Some((packet, session)))
-        });
+        let incoming = session.clone().owned_datagrams();
         let incoming = stream::select(
             incoming,
             stream::once(async move {
@@ -95,21 +96,16 @@ impl QuicUdpSessionSocket {
                 }))
             }),
         );
-        let send_session = session;
+        let send_session = session.clone();
         let send_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            // Datagrams must reach the wire in the order quinn produced them:
-            // concurrent sends complete out of order, QUIC sees the reordering
-            // as loss (one direction collapsed to a 2-packet congestion window
-            // with ~8% spurious loss and only ~175 Mbit/s), and CUBIC keeps
-            // retransmitting instead of opening the window. Send the batch
-            // sequentially; batching is already handled by the socket
-            // advertising `max_transmit_segments`, so the channel hand-off
-            // happens once per batch rather than once per packet.
+            // Keep the batch token until its last datagram has been sent
+            // or placed on the session ring. The next batch must not pass it.
             while let Some(batch) = outgoing_rx.recv().await {
-                if let Err(error) = send_session
+                let result = send_session
                     .send_segments_unreliable(batch.data, batch.segment_size)
-                    .await
-                {
+                    .await;
+                drop(batch.pending);
+                if let Err(error) = result {
                     let _ = send_error.send(error);
                     return;
                 }
@@ -120,6 +116,13 @@ impl QuicUdpSessionSocket {
             local_addr,
             peer_addr,
             incoming: Mutex::new(Box::pin(incoming)),
+            session,
+            pending: Mutex::new(Arc::new(())),
+            tx_segments: std::env::var("DOKITIER_QUIC_TX_SEGMENTS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .map(|segments| segments.clamp(1, MAX_TRANSMIT_SEGMENTS))
+                .unwrap_or(MAX_TRANSMIT_SEGMENTS),
             outgoing,
             _send_task: send_task,
             _session_guard: session_guard,
@@ -150,12 +153,24 @@ impl QuicUdpSessionSocket {
                 "zero QUIC segment size",
             ));
         }
-        // Reserve before copying so an endpoint retry on WouldBlock allocates nothing.
+        // Quinn can share this socket between connections. Serialize producers
+        // and reserve a fallback slot before the first datagram leaves. Returning
+        // WouldBlock after a partial write would replay its already-sent prefix.
+        let mut pending = self.pending.lock().unwrap();
         let permit = self.outgoing.try_reserve().map_err(map_try_send_error)?;
-        permit.send(SendBatch {
-            data: Bytes::copy_from_slice(transmit.contents),
-            segment_size,
-        });
+        let sent = if Arc::get_mut(&mut pending).is_some() {
+            self.session
+                .try_send_quic_segments(transmit.contents, segment_size)?
+        } else {
+            0
+        };
+        if sent < transmit.contents.len() {
+            permit.send(SendBatch {
+                data: Bytes::copy_from_slice(&transmit.contents[sent..]),
+                segment_size,
+                pending: pending.clone(),
+            });
+        }
         Ok(())
     }
 }
@@ -285,14 +300,7 @@ impl AsyncUdpSocket for QuicUdpSessionSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        // Large GSO batches reduce hand-off overhead but make the emission
-        // burstier; BBR's delivery-rate estimate prefers smaller batches, so
-        // allow tuning. 64 is the quinn maximum.
-        std::env::var("DOKITIER_QUIC_TX_SEGMENTS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .map(|segments| segments.clamp(1, MAX_TRANSMIT_SEGMENTS))
-            .unwrap_or(MAX_TRANSMIT_SEGMENTS)
+        self.tx_segments
     }
 
     fn max_receive_segments(&self) -> usize {

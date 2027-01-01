@@ -60,6 +60,17 @@ impl UdpSessionDatagram {
         }
     }
 
+    fn into_owned(self) -> (BytesMut, UdpSessionRecvMeta) {
+        let meta = UdpSessionRecvMeta {
+            dst_ip: self.dst_ip,
+        };
+        let bytes = match self.payload {
+            UdpSessionDatagramPayload::Bytes(bytes) => bytes,
+            UdpSessionDatagramPayload::EasyTierPacket(packet) => packet.udp_payload_bytes(),
+        };
+        (bytes, meta)
+    }
+
     pub(crate) fn into_tunnel_packet(self) -> Result<ZCPacket, BytesMut> {
         match self.payload {
             UdpSessionDatagramPayload::Bytes(payload) => Err(payload),
@@ -630,14 +641,32 @@ impl UdpSession {
     /// Transfer the existing receive buffer to an owned datagram consumer.
     pub async fn recv_owned(&self) -> io::Result<(BytesMut, UdpSessionRecvMeta)> {
         let datagram = self.receive_datagram().await?;
-        let meta = UdpSessionRecvMeta {
-            dst_ip: datagram.dst_ip,
+        Ok(datagram.into_owned())
+    }
+
+    /// Receive from one long-lived session. Register the close notification
+    /// once per stream, rather than cloning a watch receiver per datagram.
+    pub fn owned_datagrams(
+        self: Arc<Self>,
+    ) -> impl futures::Stream<Item = io::Result<(BytesMut, UdpSessionRecvMeta)>> + Send + 'static
+    {
+        let mut closed = self.closed.clone();
+        let cancelled = async move {
+            if !*closed.borrow() {
+                let _ = closed.changed().await;
+            }
         };
-        let bytes = match datagram.payload {
-            UdpSessionDatagramPayload::Bytes(bytes) => bytes,
-            UdpSessionDatagramPayload::EasyTierPacket(packet) => packet.udp_payload_bytes(),
-        };
-        Ok((bytes, meta))
+        futures::stream::unfold(self, |session| async move {
+            let packet = session.incoming.lock().await.next().await?;
+            let item = packet
+                .map(UdpSessionDatagram::into_owned)
+                .map_err(ring_socket_error_to_io);
+            Some((item, session))
+        })
+        .take_until(cancelled)
+        .chain(futures::stream::once(async {
+            Err(udp_session_closed_error())
+        }))
     }
 
     async fn receive_datagram(&self) -> io::Result<UdpSessionDatagram> {
@@ -654,6 +683,43 @@ impl UdpSession {
                 .map_err(ring_socket_error_to_io)?,
         };
         Ok(payload)
+    }
+
+    /// Send a prefix of a QUIC transmit without copying or waiting for capacity.
+    /// The caller must queue the remaining suffix before accepting another batch.
+    pub fn try_send_quic_segments(&self, data: &[u8], segment_size: usize) -> io::Result<usize> {
+        if segment_size == 0
+            || self.kind != UdpSessionKind::Quic
+            || self.codec != UdpSessionCodec::Identity
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid QUIC session transmit",
+            ));
+        }
+        self.codec
+            .validate_datagram_size(data.len().min(segment_size))?;
+        if *self.closed.borrow() {
+            return Err(udp_session_closed_error());
+        }
+        let Ok(mut tx) = self.outgoing.try_lock() else {
+            return Ok(0);
+        };
+        // The ring may be empty while its writer is still awaiting the socket.
+        if Arc::get_mut(&mut tx.pending).is_none() {
+            return Ok(0);
+        }
+        let socket = tx.socket.upgrade().ok_or_else(udp_session_closed_error)?;
+        let mut sent = 0;
+        for segment in data.chunks(segment_size) {
+            match socket.try_send_datagram(segment, tx.peer) {
+                Ok(n) if n == segment.len() => sent += n,
+                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(sent)
     }
 
     /// Split a QUIC transmit into ordered datagrams sharing one allocation.

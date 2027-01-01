@@ -742,16 +742,25 @@ async fn direct_udp_send_never_overtakes_a_blocked_writer() {
     )
     .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        session.send_unreliable(&[1]).await.unwrap();
+        // The first segment goes directly to the socket. Only the unsent suffix
+        // may be retried when the second segment blocks.
+        let batch = [1, 2];
+        assert!(session.try_send_quic_segments(&batch, 0).is_err());
+        let sent = session.try_send_quic_segments(&batch, 1).unwrap();
+        assert_eq!(sent, 1);
         assert_eq!(*socket.sent.lock().unwrap(), [1]);
-        session.send_unreliable(&[2]).await.unwrap();
+        session
+            .send_segments_unreliable(bytes::Bytes::copy_from_slice(&batch[sent..]), 1)
+            .await
+            .unwrap();
         socket.started.notified().await;
+        assert_eq!(session.try_send_quic_segments(&[3], 1).unwrap(), 0);
         session.send_unreliable(&[3]).await.unwrap();
         assert_eq!(*socket.sent.lock().unwrap(), [1]);
         socket.resume.notify_one();
         session.send(&[4]).await.unwrap();
-        session.send_unreliable(&[5]).await.unwrap();
-        assert_eq!(*socket.sent.lock().unwrap(), [1, 2, 3, 4, 5]);
+        assert_eq!(session.try_send_quic_segments(&[5, 6, 7], 2).unwrap(), 3);
+        assert_eq!(*socket.sent.lock().unwrap(), [1, 2, 3, 4, 5, 6, 7]);
     })
     .await
     .unwrap();
@@ -1515,6 +1524,26 @@ async fn dropping_udp_session_layer_closes_session_recv() {
         .unwrap_err();
 
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
+async fn owned_datagrams_wakes_pending_reader_on_session_shutdown() {
+    let local = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let remote = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let socket = Arc::new(MockVirtualUdpSocket::new(local, Vec::new()));
+    let key = UdpSessionKey::new(remote, 42);
+    let (session, shutdown) =
+        create_test_easy_tier_mux_session(socket, key, Arc::new(DashMap::new()));
+    let mut stream = Box::pin(Arc::new(session).owned_datagrams());
+    assert!(futures::poll!(stream.next()).is_pending());
+    shutdown.send(true).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]

@@ -10,11 +10,7 @@ use dokitier_core::{
         transport::ConnectedUdpSession,
     },
     socket::udp::UdpSession,
-    tunnel::{
-        Tunnel, TunnelError,
-        framed::{FramedReader, FramedWriter},
-        wrapper::TunnelWrapper,
-    },
+    tunnel::{Tunnel, TunnelError, framed::FramedReader, wrapper::TunnelWrapper},
 };
 use quinn::{
     AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError, Endpoint,
@@ -31,7 +27,9 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
+mod frame_writer;
 mod session_socket;
+pub(crate) use frame_writer::QuicFrameWriter;
 pub(crate) use session_socket::QuicUdpSessionSocket;
 
 // region config
@@ -597,7 +595,7 @@ pub(crate) async fn upgrade_connected(
     };
     Ok(Box::new(TunnelWrapper::new(
         FramedReader::new_with_associate_data(read, 4500, Some(Box::new(connection.clone()))),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+        QuicFrameWriter::new(write, Some(Box::new(connection))),
         Some(info),
     )))
 }
@@ -643,7 +641,7 @@ async fn finish_quic_session_tunnel(
     };
     Ok(Box::new(TunnelWrapper::new(
         FramedReader::new_with_associate_data(read, 2000, Some(Box::new(connection.clone()))),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+        QuicFrameWriter::new(write, Some(Box::new(connection))),
         Some(info),
     )))
 }
@@ -868,7 +866,7 @@ mod tests {
                 .await
                 .unwrap();
             let (first_write, first_read) = first_connection.open_bi().await.unwrap();
-            let mut first_send = FramedWriter::new(first_write);
+            let mut first_send = QuicFrameWriter::new(first_write, None);
             first_send
                 .send(ZCPacket::new_with_payload(b"first QUIC connection"))
                 .await
@@ -882,7 +880,7 @@ mod tests {
                 .await
                 .unwrap();
             let (second_write, second_read) = second_connection.open_bi().await.unwrap();
-            let mut second_send = FramedWriter::new(second_write);
+            let mut second_send = QuicFrameWriter::new(second_write, None);
             second_send
                 .send(ZCPacket::new_with_payload(b"second QUIC connection ready"))
                 .await

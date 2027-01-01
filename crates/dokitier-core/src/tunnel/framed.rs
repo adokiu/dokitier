@@ -138,11 +138,18 @@ impl ZCPacketToBytes for TcpZCPacketToBytes {
     fn zcpacket_into_bytes(&self, item: ZCPacket) -> Result<Bytes, TunnelError> {
         let mut item = item.convert_type(ZCPacketType::TCP);
 
-        let tcp_len = PEER_MANAGER_HEADER_SIZE + item.payload_len();
+        let tcp_len = item
+            .buf_len()
+            .checked_sub(TCP_TUNNEL_HEADER_SIZE)
+            .filter(|len| *len >= PEER_MANAGER_HEADER_SIZE)
+            .ok_or_else(|| TunnelError::InvalidPacket("packet too short".to_owned()))?;
         let Some(header) = item.mut_tcp_tunnel_header() else {
             return Err(TunnelError::InvalidPacket("packet too short".to_owned()));
         };
-        header.len.set(tcp_len.try_into().unwrap());
+        header.len.set(
+            u32::try_from(tcp_len)
+                .map_err(|_| TunnelError::ExceedMaxPacketSize(u32::MAX as usize, tcp_len))?,
+        );
 
         Ok(item.into_bytes())
     }
@@ -193,25 +200,17 @@ impl Buf for SendBufs {
                 front.advance(cnt);
                 return;
             }
-            front.advance(rem);
             cnt -= rem;
             self.bufs.pop_front();
         }
     }
 
     fn chunks_vectored<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
-        if dst.is_empty() {
-            return 0;
+        // Bytes is contiguous, so each frame needs exactly one iovec.
+        for (slot, frame) in dst.iter_mut().zip(&self.bufs) {
+            *slot = IoSlice::new(frame);
         }
-
-        let mut count = 0;
-        for buf in &self.bufs {
-            count += buf.chunks_vectored(&mut dst[count..]);
-            if count == dst.len() {
-                break;
-            }
-        }
-        count
+        dst.len().min(self.bufs.len())
     }
 
     fn copy_to_bytes(&mut self, len: usize) -> Bytes {

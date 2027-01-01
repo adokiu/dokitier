@@ -72,7 +72,7 @@
 //! ## QUIC: hand over the live connection, not a new one
 //!
 //! [`quic_tunnel_from_accepted`] wraps the *already accepted* `quinn::Connection`
-//! and its first bidirectional stream into the same `FramedReader`/`FramedWriter`
+//! and its first bidirectional stream into the same `FramedReader`/`QuicFrameWriter`
 //! layout that `core/src/tunnel/quic.rs` uses for a listener, and prepends the
 //! already-consumed first frame. The public `quinn::Endpoint` is kept alive by
 //! [`QuicConnectionKeepAlive`] so the connection is not torn down with the
@@ -261,7 +261,7 @@ use futures::StreamExt as _;
 use tokio_websockets::WebSocketStream;
 
 #[cfg(feature = "quic")]
-use dokitier_core::tunnel::framed::{FramedReader, FramedWriter};
+use dokitier_core::tunnel::framed::FramedReader;
 #[cfg(feature = "quic")]
 use dokitier_core::tunnel::wrapper::TunnelWrapper;
 #[cfg(feature = "quic")]
@@ -722,7 +722,7 @@ pub fn quic_tunnel_from_accepted(
         PrefixedReader::new(first_frame, recv),
         QUIC_FRAME_MAX_PACKET_SIZE,
     );
-    let writer = FramedWriter::new(send);
+    let writer = crate::tunnel::quic::QuicFrameWriter::new(send, None);
     let keep_alive = Box::new(QuicConnectionKeepAlive {
         connection,
         endpoint,

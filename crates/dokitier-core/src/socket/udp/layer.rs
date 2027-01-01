@@ -619,12 +619,17 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
             continue;
         }
         let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
-        if classified_sessions.contains_key(&quic_key) {
-            dispatch_existing_classified_udp_datagram(
-                &classified_sessions,
-                quic_key,
+        if let Some(entry) = classified_sessions.get(&quic_key) {
+            let dispatched = dispatch_payload_to_session(
+                &entry.incoming,
                 UdpSessionDatagram::new(payload, recv_meta),
+                UdpSessionEnqueuePolicy::Reliable,
             );
+            drop(entry);
+            if !dispatched {
+                close_classified_udp_session(&classified_sessions, quic_key);
+                tracing::debug!(?quic_key, "classified udp session data queue closed");
+            }
             continue;
         }
         match classify_udp_datagram(payload) {
@@ -693,24 +698,6 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
                 }
             }
         }
-    }
-}
-
-fn dispatch_existing_classified_udp_datagram(
-    classified_sessions: &Arc<ClassifiedUdpSessionRegistry>,
-    key: ClassifiedUdpSessionKey,
-    datagram: UdpSessionDatagram,
-) {
-    let Some(entry) = classified_sessions.get(&key) else {
-        return;
-    };
-
-    let dispatched =
-        dispatch_payload_to_session(&entry.incoming, datagram, UdpSessionEnqueuePolicy::Reliable);
-    drop(entry);
-    if !dispatched {
-        close_classified_udp_session(classified_sessions, key);
-        tracing::debug!(?key, "classified udp session data queue closed");
     }
 }
 
