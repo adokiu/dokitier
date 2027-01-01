@@ -7,6 +7,7 @@ pub mod context;
 pub mod credential_manager;
 pub mod error;
 pub mod foreign_network;
+mod ip_hops;
 pub mod peer_center;
 pub mod peer_manager;
 pub(crate) mod peer_rpc;

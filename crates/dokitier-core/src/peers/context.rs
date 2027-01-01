@@ -520,6 +520,7 @@ impl Default for TrustedKeyMapManager {
 /// this as a core-wide global context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PeerPacketPolicy {
+    pub(crate) packet_ttl: u8,
     pub(crate) disable_relay_data: bool,
     pub(crate) p2p_only: bool,
     pub(crate) latency_first: bool,
@@ -530,6 +531,10 @@ pub(crate) struct PeerPacketPolicy {
 impl PeerPacketPolicy {
     fn from_flags(flags: &Flags) -> Self {
         Self {
+            packet_ttl: match flags.packet_ttl {
+                0 => crate::peers::peer_manager::DEFAULT_PACKET_TTL,
+                ttl => ttl.min(u8::MAX as u32) as u8,
+            },
             disable_relay_data: flags.disable_relay_data,
             p2p_only: flags.p2p_only,
             latency_first: flags.latency_first && !flags.p2p_only,
@@ -558,10 +563,7 @@ pub(crate) trait PeerContext: Send + Sync {
     /// 0 means "use the default". Every forwarding node decrements the budget
     /// and drops the packet at zero, so routing loops cannot circle forever.
     fn packet_ttl(&self) -> u8 {
-        match self.flags().packet_ttl {
-            0 => crate::peers::peer_manager::DEFAULT_PACKET_TTL,
-            ttl => ttl.min(u8::MAX as u32) as u8,
-        }
+        self.packet_policy().packet_ttl
     }
 
     fn packet_policy(&self) -> PeerPacketPolicy {

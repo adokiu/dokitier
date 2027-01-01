@@ -105,6 +105,7 @@ pub enum PacketType {
     NoiseHandshakeMsg3 = 15,
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
+    IpTimeExceeded = 22,
 
     // used internally,
     DataWithKcpSrcModified = 18,
@@ -546,6 +547,8 @@ pub struct ZCPacket {
     packet_type: ZCPacketType,
     /// Local scheduling metadata; never serialized into a tunnel packet.
     pub(crate) flow_key: Option<FlowKey>,
+    /// Held locally until end-to-end encryption completes on a relayed send.
+    pub(crate) hop_token: Option<u64>,
 }
 
 impl ZCPacket {
@@ -562,6 +565,7 @@ impl ZCPacket {
             inner: BytesMut::new(),
             packet_type: ZCPacketType::NIC,
             flow_key: None,
+            hop_token: None,
         }
     }
 
@@ -570,6 +574,7 @@ impl ZCPacket {
             inner: buf,
             packet_type,
             flow_key: None,
+            hop_token: None,
         }
     }
 

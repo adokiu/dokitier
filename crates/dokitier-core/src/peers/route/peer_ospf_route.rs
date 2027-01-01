@@ -1285,7 +1285,10 @@ pub fn new_updated_self_route_peer_info(
         version: 0,
 
         easytier_version: context.easytier_version(),
-        feature_flag: Some(context.feature_flags()),
+        feature_flag: Some(crate::proto::common::PeerFeatureFlag {
+            ip_hop_limit: true,
+            ..context.feature_flags()
+        }),
         peer_route_id,
         network_length: ipv4
             .as_ref()

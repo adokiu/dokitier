@@ -686,6 +686,20 @@ mod tests {
         (peer, receiver)
     }
 
+    // The network peer relays both directions between the attached client
+    // and the exit. Only the TTL and IPv4 header checksum may change.
+    fn assert_one_ipv4_relay(received: &[u8], original: &[u8]) {
+        assert_eq!(&received[..8], &original[..8]);
+        assert_eq!(received[8], original[8] - 1);
+        assert_eq!(received[9], original[9]);
+        assert_eq!(&received[12..], &original[12..]);
+        let sum = received[..20].chunks_exact(2).fold(0u32, |sum, word| {
+            let sum = sum + u32::from(u16::from_be_bytes([word[0], word[1]]));
+            (sum & 0xffff) + (sum >> 16)
+        });
+        assert_eq!(sum, 0xffff);
+    }
+
     async fn check_attached_peer_exit_nodes(secure: bool) {
         let (network, store) = peer_manager_with_acl_and_secure(Vec::new(), secure);
         network.run().await.unwrap();
@@ -742,7 +756,7 @@ mod tests {
                 .expect("exit node did not receive the client packet")
                 .unwrap()
                 .into_core_packet();
-            assert_eq!(packet.payload(), request.as_slice());
+            assert_one_ipv4_relay(packet.payload(), &request);
             let header = packet.peer_manager_header().unwrap();
             assert!(header.is_exit_node());
             assert_eq!(header.from_peer_id.get(), attached.peer_id());
@@ -759,7 +773,7 @@ mod tests {
                 .await
                 .expect("exit reply did not reach the client")
                 .unwrap();
-            assert_eq!(received.payload(), reply.as_slice());
+            assert_one_ipv4_relay(received.payload(), &reply);
         }
 
         network.update_exit_nodes(Vec::new()).await;
@@ -786,7 +800,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .into_core_packet();
-        assert_eq!(packet.payload(), request.as_slice());
+        assert_one_ipv4_relay(packet.payload(), &request);
         assert!(!packet.peer_manager_header().unwrap().is_exit_node());
 
         attached.close().await;

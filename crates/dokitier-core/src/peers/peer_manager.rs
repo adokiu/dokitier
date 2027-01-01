@@ -65,6 +65,7 @@ use super::{
     error::Error,
     foreign_network::client::ForeignNetworkClient,
     foreign_network::{ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar},
+    ip_hops,
     peer_center::instance::PeerCenterPeerManagerTrait,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
     public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Runtime},
@@ -2784,6 +2785,9 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
+        self.relay_peer_map
+            .ip_hops
+            .prepare(&mut msg, packet_policy.packet_ttl);
         try_compress_and_encrypt(
             self.data_compress_algo,
             &self.encryptor,
@@ -3008,6 +3012,9 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
+        self.relay_peer_map
+            .ip_hops
+            .prepare(&mut msg, packet_policy.packet_ttl);
         try_compress_and_encrypt(
             self.data_compress_algo,
             &self.encryptor,
@@ -3230,6 +3237,45 @@ impl PeerPacketRouter {
         panic!("done_peer_recv");
     }
 
+    async fn send_time_exceeded(&self, source: PeerId, token: u64) {
+        let addr = if ip_hops::is_v6(token) {
+            self.context.ipv6().map(|ip| IpAddr::V6(ip.address()))
+        } else {
+            self.context.ipv4().map(|ip| IpAddr::V4(ip.address()))
+        };
+        let Some(addr) = addr else { return };
+        if !self.relay_peer_map.ip_hops.allow_reply() {
+            return;
+        }
+        let mut reply = ip_hops::expiry_message(token, addr);
+        reply.fill_peer_manager_hdr(self.my_peer_id, source, PacketType::IpTimeExceeded as u8);
+        if let Err(e) = try_compress_and_encrypt(
+            CompressorAlgo::None,
+            &self.encryptor,
+            &mut reply,
+            self.secure_mode_enabled,
+        )
+        .await
+        {
+            tracing::debug!(?e, "cannot encrypt hop expiry");
+            return;
+        }
+        if let Err(e) = send_msg_internal(
+            self.peers.as_ref(),
+            &self.foreign_client,
+            &self.relay_peer_map,
+            Some(&self.traffic_metrics),
+            reply,
+            source,
+            self.context.packet_policy(),
+            None,
+        )
+        .await
+        {
+            tracing::debug!(?e, "cannot return hop expiry");
+        }
+    }
+
     async fn handle_packet(
         &self,
         mut ret: ZCPacket,
@@ -3247,6 +3293,7 @@ impl PeerPacketRouter {
             ingress,
             destination_is_attached,
         );
+        let hop_token = ip_hops::token(&ret);
         let Some(hdr) = ret.mut_peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
             return;
@@ -3258,6 +3305,7 @@ impl PeerPacketRouter {
         let packet_type = hdr.packet_type;
         let is_encrypted = hdr.is_encrypted();
         let is_exit_packet = hdr.is_exit_node();
+        let hops_traveled = hdr.forward_counter;
         if is_exit_packet && to_peer_id == self.my_peer_id && diag_sample() {
             tracing::info!(
                 target: "CORE",
@@ -3278,6 +3326,15 @@ impl PeerPacketRouter {
                 return;
             }
 
+            if let Some(token) = hop_token
+                && ip_hops::expired(token, hops_traveled)
+            {
+                if from_peer_id != self.my_peer_id && ip_hops::should_reply(token, hops_traveled) {
+                    self.send_time_exceeded(from_peer_id, token).await;
+                }
+                return;
+            }
+
             // Configured TTL (hops) applies to every forwarded packet, data and
             // control alike. `forward_counter` counts how many nodes the packet
             // already crossed; it is dropped once that count reaches the
@@ -3286,7 +3343,6 @@ impl PeerPacketRouter {
             // several-hundred-node mesh legitimately exceeds a handful of hops,
             // so the budget must scale with the configured TTL instead.
             let ttl = self.packet_ttl();
-            let hops_traveled = hdr.forward_counter;
             if hops_traveled >= ttl {
                 tracing::warn!(
                     target: "CORE",
@@ -3397,6 +3453,9 @@ impl PeerPacketRouter {
                 let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
                 return;
             }
+            if hop_token.is_some() {
+                ip_hops::strip_token(&mut ret);
+            }
             if !self.secure_mode_enabled {
                 if let Err(e) = self.encryptor.decrypt(&mut ret) {
                     tracing::error!(?e, "decrypt failed");
@@ -3432,6 +3491,33 @@ impl PeerPacketRouter {
             self.counters
                 .compress_rx_bytes_after
                 .add(ret.buf_len() as u64);
+
+            if packet_type == PacketType::IpTimeExceeded as u8 {
+                let Some(info) = self.route.get_peer_route_info(from_peer_id) else {
+                    return;
+                };
+                let addr = match ret.payload_len() {
+                    12 => info.ipv4_addr.map(|ip| IpAddr::V4(ip.into())),
+                    24 => info
+                        .ipv6_addr
+                        .and_then(|ip| ip.address)
+                        .map(|ip| IpAddr::V6(ip.into())),
+                    _ => None,
+                };
+                let Some(icmp) =
+                    addr.and_then(|addr| self.relay_peer_map.ip_hops.complete(ret.payload(), addr))
+                else {
+                    return;
+                };
+                ret = icmp;
+                ret.fill_peer_manager_hdr(from_peer_id, self.my_peer_id, PacketType::Data as u8);
+            }
+            if (packet_type == PacketType::Data as u8
+                || packet_type == PacketType::IpTimeExceeded as u8)
+                && !ip_hops::apply_hops(ret.mut_payload(), hops_traveled.saturating_sub(1))
+            {
+                return;
+            }
 
             if !self.acl_filter.process_packet_with_acl(
                 &ret,
@@ -4346,6 +4432,135 @@ mod tests {
             assert_eq!(packet.peer_manager_header().unwrap().to_peer_id.get(), 0);
             set_packet_destination(packet.mut_payload(), self.0);
             true
+        }
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[tokio::test]
+    async fn ip_hops_across_two_secure_relays() {
+        check_ip_hops(true).await;
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[tokio::test]
+    async fn ip_hops_across_two_shared_key_relays() {
+        check_ip_hops(false).await;
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    async fn check_ip_hops(secure: bool) {
+        let v4 = |n| Ipv4Addr::new(10, 82, 0, n);
+        let v6 = |n| Ipv6Addr::new(0xfd82, 0, 0, 0, 0, 0, 0, n);
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for n in 1..=4 {
+            let mut runtime = portable_runtime_config("ip-hops");
+            runtime.core.routes.ipv4 = Some(IpPrefix::new(v4(n).into(), 24).unwrap());
+            runtime.core.routes.ipv6 = Some(IpPrefix::new(v6(n.into()).into(), 64).unwrap());
+            let private = StaticSecret::from([n; 32]);
+            runtime.secure_mode = secure.then(|| crate::proto::common::SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
+                local_public_key: Some(
+                    BASE64_STANDARD.encode(PublicKey::from(&private).as_bytes()),
+                ),
+            });
+            let (tx, rx) = host_packet_channel();
+            let peer =
+                PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), tx)
+                    .unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(rx);
+        }
+        for pair in peers.windows(2) {
+            let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (a, b) = tokio::join!(
+                pair[0].add_client_tunnel(client),
+                pair[1].add_tunnel_as_server(server),
+            );
+            a.unwrap();
+            b.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for n in 0..4 {
+                for other in 0..4 {
+                    if n == other {
+                        continue;
+                    }
+                    while peers[n]
+                        .get_msg_dst_peer(&v4(other as u8 + 1).into())
+                        .await
+                        .0
+                        != [peers[other].my_peer_id()]
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("chain did not converge");
+
+        for ipv6 in [false, true] {
+            for ttl in [1u8, 2, 3, 64] {
+                let mut packet = if ipv6 { vec![0u8; 48] } else { vec![0u8; 28] };
+                let dst = if ipv6 {
+                    packet[0] = 0x60;
+                    packet[5] = 8;
+                    packet[6] = 17;
+                    packet[7] = ttl;
+                    packet[8..24].copy_from_slice(&v6(1).octets());
+                    IpAddr::V6(v6(4))
+                } else {
+                    packet[0] = 0x45;
+                    packet[3] = 28;
+                    packet[8] = ttl;
+                    packet[9] = 17;
+                    packet[12..16].copy_from_slice(&v4(1).octets());
+                    IpAddr::V4(v4(4))
+                };
+                // Cover Windows tracert's ICMP echo and Unix traceroute's UDP probes.
+                let probe = if secure && !ipv6 {
+                    packet[9] = 1;
+                    let [hi, lo] = (!(0x0800u16 + 0x1234 + u16::from(ttl))).to_be_bytes();
+                    [8, 0, hi, lo, 0x12, 0x34, 0, ttl]
+                } else {
+                    [0x12, 0x34, 0x82, ttl, 0, 8, 0, 0]
+                };
+                packet.last_chunk_mut::<8>().unwrap().copy_from_slice(&probe);
+                set_packet_destination(&mut packet, dst);
+                peers[0]
+                    .send_msg_by_ip(ZCPacket::new_with_payload(&packet), dst, false)
+                    .await
+                    .unwrap();
+                let receiver = if ttl <= 2 { 0 } else { 3 };
+                let reply =
+                    tokio::time::timeout(Duration::from_secs(6), receivers[receiver].recv())
+                        .await
+                        .unwrap_or_else(|_| panic!("missing reply for {dst} ttl {ttl}"))
+                        .unwrap();
+                let data = reply.payload();
+                if ttl <= 2 {
+                    if ipv6 {
+                        assert_eq!(&data[8..24], &v6(u16::from(ttl + 1)).octets());
+                        assert_eq!(&data[24..40], &v6(1).octets());
+                        assert_eq!(&data[40..42], &[3, 0]);
+                    } else {
+                        assert_eq!(&data[12..16], &v4(ttl + 1).octets());
+                        assert_eq!(&data[16..20], &v4(1).octets());
+                        assert_eq!(&data[20..22], &[11, 0]);
+                    }
+                    assert_eq!(data.last_chunk::<8>().unwrap(), &probe);
+                } else {
+                    packet[if ipv6 { 7 } else { 8 }] -= 2;
+                    set_packet_destination(&mut packet, dst);
+                    assert_eq!(data, packet);
+                }
+            }
+        }
+        for peer in peers {
+            peer.clear_resources().await;
         }
     }
 

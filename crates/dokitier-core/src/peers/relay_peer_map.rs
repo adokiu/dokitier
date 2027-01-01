@@ -51,6 +51,7 @@ impl Default for RelayPeerState {
 }
 
 pub struct RelayPeerMap {
+    pub(super) ip_hops: super::ip_hops::IpHops,
     route_transport: Arc<dyn RelayRouteTransport>,
     context: ArcPeerContext,
     metric_network_name: String,
@@ -189,6 +190,7 @@ impl RelayPeerMap {
             .unwrap_or(false);
         let metric_network_name = context.network_name();
         Arc::new(Self {
+            ip_hops: Default::default(),
             route_transport,
             context,
             metric_network_name,
@@ -262,10 +264,22 @@ impl RelayPeerMap {
 
     async fn send_via_next_hop(
         &self,
-        msg: ZCPacket,
+        mut msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
+        // This path also handles packets queued during a secure handshake.
+        // Legacy destinations must never receive an extended data frame.
+        if let Some(token) = msg.hop_token.take()
+            && self
+                .route_transport
+                .get_route_peer_info(dst_peer_id)
+                .await
+                .and_then(|info| info.feature_flag)
+                .is_some_and(|flags| flags.ip_hop_limit)
+        {
+            super::ip_hops::append_token(&mut msg, token);
+        }
         self.route_transport
             .send_msg_to_next_hop(msg, dst_peer_id, policy)
             .await
@@ -803,6 +817,7 @@ impl RelayPeerMap {
     }
 
     pub fn evict_idle_sessions(&self, idle: Duration) {
+        self.ip_hops.prune();
         let now = Instant::now();
         let mut to_remove = Vec::new();
         for entry in self.states.iter() {
@@ -979,6 +994,29 @@ mod tests {
                 .push((msg, dst_peer_id, policy));
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn ip_hops_legacy_destination_keeps_original_wire_format() {
+        let (context, _) = relay_test_context(1);
+        let transport = Arc::new(ForwardedPacketTransport::default());
+        let relay = RelayPeerMap::new(
+            transport.clone(),
+            context,
+            1,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut packet = ZCPacket::new_with_payload(b"encrypted data");
+        packet.fill_peer_manager_hdr(1, 3, PacketType::Data as u8);
+        let original = packet.clone();
+        packet.hop_token = Some(123);
+        relay
+            .send_via_next_hop(packet, 3, NextHopPolicy::LeastHop)
+            .await
+            .unwrap();
+        let sent = transport.packets.lock().unwrap().pop().unwrap().0;
+        assert_eq!(sent.tunnel_payload(), original.tunnel_payload());
+        assert!(sent.hop_token.is_none());
     }
 
     #[tokio::test]
