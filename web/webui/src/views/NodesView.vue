@@ -423,6 +423,7 @@
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api'
+import { vpnIpSortKey } from '@/utils/vpnIp'
 import DetailDrawer from '@/components/DetailDrawer.vue'
 import DokTable from '@/components/DokTable.vue'
 import NetworkConfigEditor from '@/components/NetworkConfigEditor.vue'
@@ -436,7 +437,7 @@ const { t } = useI18n()
 const headers = computed(() => [
   { title: t('nodes.columns.status'), key: 'status', width: 88 },
   { title: t('nodes.columns.name'), key: 'alias', width: 220 },
-  { title: t('nodes.columns.vpnIp'), key: 'vpnIp', width: 132 },
+  { title: t('nodes.columns.vpnIp'), key: 'vpnIp', value: item => vpnIpSortKey(ipInfo(item, 'vpn')), width: 132 },
   { title: t('nodes.columns.publicIp'), key: 'publicIp', width: 180 },
   { title: t('nodes.columns.version'), key: 'version', width: 190 },
   { title: t('nodes.columns.cpu'), key: 'cpu', width: 160 },
@@ -931,7 +932,9 @@ function shortIp(ip) {
 
 function ipInfo(item, kind) {
   const insts = networksOf(item)
-  const inst = insts.find((i) => i.ipv4 || i.ipv6) || insts[0]
+  const inst = networkFilter.value
+    ? insts.find(i => i.network_name === networkFilter.value)
+    : insts.find(i => i.ipv4 || i.ipv6) || insts[0]
   const v4 = kind === 'vpn' ? inst?.ipv4 : item.public_ipv4
   const v6 = kind === 'vpn' ? inst?.ipv6 : item.public_ipv6
   return { v4: v4 || '', v6: shortIp(v6), v6full: v6 || '' }

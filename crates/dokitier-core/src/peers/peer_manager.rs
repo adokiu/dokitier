@@ -1377,6 +1377,14 @@ impl PeerManagerCore {
         }
     }
 
+    /// Policy used for locally originated VPN data, including controller settings.
+    pub fn uses_cost_routes(&self) -> bool {
+        matches!(
+            forwarding_policy(self.context.packet_policy(), PacketType::Data as u8, false),
+            NextHopPolicy::LeastCost
+        )
+    }
+
     pub async fn list_route_snapshots(&self) -> Vec<CoreRoute> {
         self.get_route().list_routes().await
     }
@@ -2796,6 +2804,7 @@ impl PeerOutboundPacketRouter {
             Some(&self.traffic_metrics),
             msg,
             dst_peer_id,
+            packet_policy,
             None,
         )
         .await;
@@ -2962,6 +2971,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.traffic_metrics),
                 msg,
                 cur_to_peer_id,
+                packet_policy,
                 None,
             )
             .await;
@@ -3061,6 +3071,7 @@ impl PeerOutboundPacketRouter {
                 Some(&self.traffic_metrics),
                 msg,
                 *peer_id,
+                packet_policy,
                 None,
             )
             .await
@@ -3354,6 +3365,7 @@ impl PeerPacketRouter {
                 tx_metrics,
                 ret,
                 to_peer_id,
+                self.context.packet_policy(),
                 Some(from_peer_id),
             )
             .await;
@@ -3697,6 +3709,18 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 }
 
+fn forwarding_policy(flags: PeerPacketPolicy, packet_type: u8, latency_first: bool) -> NextHopPolicy {
+    // Keep probes and ordinary control traffic on the link they measure.
+    let data = traffic_kind(packet_type) == TrafficKind::Data;
+    if data && !flags.p2p_only {
+        get_next_hop_policy(flags.latency_first || latency_first)
+    } else if !data && latency_first {
+        NextHopPolicy::LeastCost
+    } else {
+        NextHopPolicy::LeastHop
+    }
+}
+
 pub(crate) async fn send_msg_internal(
     peers: &PeerMap,
     foreign_network_client: &Arc<ForeignNetworkClient>,
@@ -3704,46 +3728,29 @@ pub(crate) async fn send_msg_internal(
     direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
     msg: ZCPacket,
     dst_peer_id: PeerId,
+    packet_policy: PeerPacketPolicy,
     avoid_peer: Option<PeerId>,
 ) -> Result<(), Error> {
-    let (policy, is_latency_first, packet_type, msg_len) = {
-        let header = msg.peer_manager_header().unwrap();
-        (
-            get_next_hop_policy(header.is_latency_first()),
-            header.is_latency_first(),
-            header.packet_type,
-            msg.buf_len() as u64,
-        )
-    };
-    // Loop-free next hop selection. The latency-first table is computed per
-    // node from a graph that can disagree with a neighbour's (metrics arrive
-    // at different times / incarnations), and two nodes may then point at each
-    // other: forwarding along it bounced packets between jp-akile and jp-gcp
-    // until the hop counter dropped them, so every relayed ping to that
-    // segment black-holed. Never send a forwarded packet back to the peer it
-    // just came from, and when the latency-first answer is unusable, use the
-    // other policy's answer instead of dropping the packet.
-    // Route lookup only when the destination is not directly connected. For a
-    // directly connected peer `has_peer` (a DashMap hit) already decides the
-    // path, and the old unconditional lookup took `routes.read()` twice per
-    // packet before reaching the same branch.
-    let gateway = if peers.has_peer(dst_peer_id) {
+    let header = msg.peer_manager_header().unwrap();
+    let packet_type = header.packet_type;
+    let msg_len = msg.buf_len() as u64;
+    let policy = forwarding_policy(packet_policy, packet_type, header.is_latency_first());
+    let direct = peers.get_peer_by_id(dst_peer_id);
+    let gateway = if direct.is_some() && matches!(policy, NextHopPolicy::LeastHop) {
         None
     } else {
         resolve_loop_free_gateway(
             peers,
             foreign_network_client,
             dst_peer_id,
-            is_latency_first,
+            matches!(policy, NextHopPolicy::LeastCost),
             avoid_peer,
-        )
-        .await
+        ).await
     };
-
-    // Direct p2p link first, exactly like the v2.7.12/upstream ordering: the
-    // hot path must not touch the route table at all. Only peers we are not
-    // connected to fall back to gateway resolution.
-    let send_result = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+    // A live direct connection remains the fallback on a missing or unusable
+    // route, but cannot override a cheaper usable relay.
+    let via_relay = gateway.as_ref().is_some_and(|(hop, _)| *hop != dst_peer_id);
+    let send_result = if let Some(peer) = direct.filter(|_| !via_relay) {
         crate::peers::link_policy::add_link_dst_bytes(dst_peer_id, dst_peer_id, msg_len);
         // Data packets are droppable and must never block the router on a
         // congested link; control/RPC packets keep the awaiting send because
@@ -3766,7 +3773,7 @@ pub(crate) async fn send_msg_internal(
         }
     } else if peers.is_self(dst_peer_id) {
         peers.send_msg_directly(msg, dst_peer_id).await
-    } else if foreign_network_client.has_next_hop(dst_peer_id) {
+    } else if !via_relay && foreign_network_client.has_next_hop(dst_peer_id) {
         foreign_network_client.send_msg(msg, dst_peer_id).await
     } else if let Some((gateway, gateway_policy)) = gateway {
         if gateway != dst_peer_id
@@ -4921,6 +4928,17 @@ mod tests {
             panic!("construction outside Tokio must fail");
         };
         assert!(error.to_string().contains("entered Tokio runtime"));
+    }
+
+    #[test]
+    fn min_latency_policy_respects_direct_only_and_control_traffic() {
+        let mut flags = PeerPacketPolicy { latency_first: true, ..Default::default() };
+        for kind in [PacketType::Data, PacketType::QuicSrc, PacketType::KcpDst] {
+            assert!(matches!(forwarding_policy(flags, kind as u8, false), NextHopPolicy::LeastCost));
+        }
+        assert!(matches!(forwarding_policy(flags, PacketType::Ping as u8, false), NextHopPolicy::LeastHop));
+        flags.p2p_only = true;
+        assert!(matches!(forwarding_policy(flags, PacketType::Data as u8, true), NextHopPolicy::LeastHop));
     }
 
     #[test]

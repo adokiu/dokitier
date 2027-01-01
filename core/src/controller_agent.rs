@@ -442,6 +442,14 @@ fn memory_usage(sys: &sysinfo::System) -> (u64, u64) {
     (sys.used_memory(), sys.total_memory())
 }
 
+// The signature and the published snapshot must select the same OSPF table.
+fn active_route(route: &dokitier_proto::core_peer::peer::Route, use_cost: bool) -> (u32, i32) {
+    if use_cost && let Some(hop) = route.next_hop_peer_id_latency_first {
+        return (hop, route.cost_latency_first.unwrap_or(route.cost));
+    }
+    (route.next_hop_peer_id, route.cost)
+}
+
 async fn snapshot(manager: &NativeInstanceManager, public_ipv4: Option<&str>, public_ipv6: Option<&str>) -> Value {
     let mut instances = Vec::new();
     for instance in manager.instances() {
@@ -460,7 +468,9 @@ async fn snapshot(manager: &NativeInstanceManager, public_ipv4: Option<&str>, pu
             "p2p_group": identity.p2p_group.clone().unwrap_or_default(),
             "local": true,
         })];
+        let use_cost = instance.peer_manager().uses_cost_routes();
         for route in instance.route_snapshots().await {
+            let (next_hop, cost) = active_route(&route, use_cost);
             let route_bw = dokitier_core::peers::link_policy::node_bandwidth(route.peer_id);
             topo_nodes.push(json!({
                 "peer_id": route.peer_id,
@@ -471,8 +481,8 @@ async fn snapshot(manager: &NativeInstanceManager, public_ipv4: Option<&str>, pu
                 "ipv4": route.ipv4_addr.map(|x| x.to_string()),
                 "version": route.version,
                 "p2p_group": route.p2p_group,
-                "next_hop_peer_id": route.next_hop_peer_id,
-                "cost": route.cost,
+                "next_hop_peer_id": next_hop,
+                "cost": cost,
                 "local": false,
             }));
         }
@@ -483,6 +493,7 @@ async fn snapshot(manager: &NativeInstanceManager, public_ipv4: Option<&str>, pu
             let tunnels: Vec<serde_json::Value> = peer.conns.iter().map(|conn| {
                 let stats = conn.stats.clone().unwrap_or_default();
                 json!({
+                    "conn_id": conn.conn_id,
                     "type": conn.tunnel.as_ref().map(|t| t.tunnel_type.clone()).unwrap_or_default(),
                     "remote_addr": conn.tunnel.as_ref().and_then(|t| t.remote_addr.as_ref()).map(|u| u.to_string()),
                     "local_addr": conn.tunnel.as_ref().and_then(|t| t.local_addr.as_ref()).map(|u| u.to_string()),
@@ -551,19 +562,21 @@ async fn static_signature(manager: &NativeInstanceManager) -> u64 {
     for instance in manager.instances() {
         instance.instance_id().to_string().hash(&mut hasher);
         instance.peer_manager().network_identity().network_name.hash(&mut hasher);
-        let mut peers: Vec<u32> = instance
+        let use_cost = instance.peer_manager().uses_cost_routes();
+        use_cost.hash(&mut hasher);
+        let mut peers: Vec<_> = instance
             .peer_snapshots()
             .await
             .iter()
-            .map(|peer| peer.peer_id)
+            .flat_map(|peer| peer.conns.iter().map(move |conn| (peer.peer_id, conn.conn_id.clone())))
             .collect();
         peers.sort_unstable();
         peers.hash(&mut hasher);
-        let mut routes: Vec<u32> = instance
+        let mut routes: Vec<_> = instance
             .route_snapshots()
             .await
             .iter()
-            .map(|route| route.peer_id)
+            .map(|route| (route.peer_id, active_route(route, use_cost)))
             .collect();
         routes.sort_unstable();
         routes.hash(&mut hasher);
@@ -600,6 +613,7 @@ async fn metrics(
                         conn.loss_rate as f64 * 100.0,
                         stats.rx_bytes,
                         stats.tx_bytes,
+                        conn.conn_id,
                     ])
                 })
                 .collect();
@@ -1297,16 +1311,14 @@ async fn session(
     tracing::info!(endpoint = %settings.url, node_id = %settings.node_id, "controller agent connected");
 
     // Static topology: nodes, names, addresses, versions, tunnel types and
-    // route costs are reported once per console session. Anything that changes
-    // only across restarts or reconnects lives here, not in the per-second
-    // metrics frame.
+    // selected next hops are refreshed whenever their signature changes.
+    let mut last_static_sig = static_signature(manager).await;
     let initial = serde_json::json!({
         "type": "snapshot",
         "node_id": settings.node_id,
         "data": snapshot(manager, public_ipv4.as_deref(), public_ipv6.as_deref()).await,
     });
     transport.send(&cipher.encrypt(&initial)).await?;
-    let mut last_static_sig = static_signature(manager).await;
 
     let interval = Duration::from_secs(settings.interval_secs.max(1));
     let heartbeat_every = Duration::from_secs(settings.heartbeat_secs.max(5));

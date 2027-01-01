@@ -243,7 +243,11 @@ pub struct OspfRouteTable {
     cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
     cidr_v6_peer_id_map: ArcSwap<PrefixMap<Ipv6Cidr, PeerIdVersion>>,
     next_hop_map_version: AtomicVersion,
+    // Destination -> (proposed first hop, time it first became strictly faster).
+    pending_latency: DashMap<PeerId, (PeerId, Instant)>,
 }
+
+const LATENCY_HOLD: Duration = Duration::from_secs(5);
 
 impl OspfRouteTable {
     pub fn new() -> Self {
@@ -256,6 +260,7 @@ impl OspfRouteTable {
             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             next_hop_map_version: AtomicVersion::new(),
+            pending_latency: DashMap::with_shard_amount(small_map_shard_amount()),
         }
     }
 
@@ -399,6 +404,7 @@ impl OspfRouteTable {
             // remove next hop map for peers we cannot reach.
             v.version >= cur_version
         });
+        self.pending_latency.retain(|dst, _| self.peer_reachable(*dst));
         self.peer_infos.retain(|k, _| {
             // remove peer info for peers we cannot forward to.
             self.peer_reachable(*k)
@@ -431,7 +437,7 @@ impl OspfRouteTable {
         // model so jittering RTTs cannot flip equal-ish paths.
         let caps = [f64::INFINITY];
         let base_of = |e: &SmartEdge, _util: Option<f64>| -> i64 {
-            if e.avoid_relay {
+            if e.avoid_relay && e.from != my_peer_id {
                 AVOID_RELAY_COST as i64
             } else {
                 e.latency_ms.max(1) as i64
@@ -463,6 +469,7 @@ impl OspfRouteTable {
                 &cap_of,
                 &penalty_of,
                 &|_e: &SmartEdge, _dst: PeerId| -> Option<f64> { None },
+                RouteCostMode::MinLatency,
                 version,
             );
         }
@@ -587,6 +594,7 @@ impl OspfRouteTable {
                 &cap_of,
                 &penalty_of,
                 &util_of,
+                RouteCostMode::Smart,
                 version,
             );
         }
@@ -595,8 +603,7 @@ impl OspfRouteTable {
     /// Install one mode-computed candidate with path stickiness: when the best
     /// first hop changed, the previous one is kept only if it still reaches
     /// the destination under the same model (validated over the current edge
-    /// list) within a 20% cost margin. Dead paths never stick; metric jitter
-    /// cannot flip traffic between paths.
+    /// list). Smart uses a cost margin, minimum RTT uses a hold timer.
     #[allow(clippy::too_many_arguments)]
     fn install_mode_candidate(
         &self,
@@ -609,48 +616,58 @@ impl OspfRouteTable {
         cap_of: &dyn Fn(&SmartEdge, PeerId) -> f64,
         penalty_of: &dyn Fn(f64) -> i64,
         util_of: &dyn Fn(&SmartEdge, PeerId) -> Option<f64>,
+        mode: RouteCostMode,
         version: Version,
     ) {
         let info = OspfNextHopInfo {
             next_hop_peer_id: candidate.1,
             path_latency: candidate.0.clamp(1, i32::MAX as i64) as i32,
-            path_len: candidate.2 + 1,
+            path_len: candidate.2,
             version,
         };
         let old = self.next_hop_map.get(&dst).map(|x| *x);
-        let changed = old.as_ref().is_some_and(|old| {
-            old.version < version
-                && old.next_hop_peer_id != info.next_hop_peer_id
-                && old.path_latency > 0
-                && old.next_hop_peer_id != my_peer_id
+        if old.is_some_and(|old| old.version >= version) {
+            return;
+        }
+        let previous = old.filter(|old| {
+            old.next_hop_peer_id != info.next_hop_peer_id && old.next_hop_peer_id != my_peer_id
+        }).and_then(|old| {
+            let (total, hops) = Self::path_total_under_model(
+                my_peer_id, old.next_hop_peer_id, dst, edges, caps,
+                base_of, cap_of, penalty_of, util_of,
+            )?;
+            Some(OspfNextHopInfo {
+                next_hop_peer_id: old.next_hop_peer_id,
+                path_latency: total.clamp(1, i32::MAX as i64) as i32,
+                path_len: hops,
+                version,
+            })
         });
-        let info = if changed {
-            let old = old.unwrap();
-            let old_total = Self::path_total_under_model(
-                my_peer_id,
-                old.next_hop_peer_id,
-                dst,
-                edges,
-                caps,
-                base_of,
-                cap_of,
-                penalty_of,
-                util_of,
-            );
-            match old_total {
-                Some(old_total) if old_total * 100 <= info.path_latency as i64 * 120 => {
-                    OspfNextHopInfo {
-                        next_hop_peer_id: old.next_hop_peer_id,
-                        path_latency: old_total.clamp(1, i32::MAX as i64) as i32,
-                        path_len: old.path_len,
-                        version,
+        let mut info = info;
+        let mut pending = false;
+        if let Some(previous) = previous {
+            let hold = if mode == RouteCostMode::MinLatency {
+                if previous.path_latency <= info.path_latency {
+                    true
+                } else {
+                    let mut proposal = self.pending_latency.entry(dst)
+                        .or_insert_with(|| (info.next_hop_peer_id, Instant::now()));
+                    if proposal.0 != info.next_hop_peer_id {
+                        *proposal = (info.next_hop_peer_id, Instant::now());
                     }
+                    pending = proposal.1.elapsed() < LATENCY_HOLD;
+                    pending
                 }
-                _ => info,
+            } else {
+                previous.path_latency as i64 * 100 <= info.path_latency as i64 * 120
+            };
+            if hold {
+                info = previous;
             }
-        } else {
-            info
-        };
+        }
+        if !pending && mode == RouteCostMode::MinLatency {
+            self.pending_latency.remove(&dst);
+        }
         self.next_hop_map
             .entry(dst)
             .and_modify(|x| {
@@ -661,7 +678,7 @@ impl OspfRouteTable {
             .or_insert(info);
     }
 
-    /// Best total cost from `from_hop` to `dst` under the same model, or None
+    /// Cost and hops via the old first link, including that link itself, or None
     /// when the old hop can no longer reach the destination. Edges entering
     /// `my_peer_id` are excluded: a path that leads back through us is a
     /// forwarding loop, not a valid reason to keep sticking to the old hop.
@@ -676,19 +693,19 @@ impl OspfRouteTable {
         cap_of: &dyn Fn(&SmartEdge, PeerId) -> f64,
         penalty_of: &dyn Fn(f64) -> i64,
         util_of: &dyn Fn(&SmartEdge, PeerId) -> Option<f64>,
-    ) -> Option<i64> {
-        let mut min_total: Option<i64> = None;
+    ) -> Option<(i64, usize)> {
+        let mut min_total = None;
         for &level in caps {
             let weighted: Vec<(PeerId, PeerId, i64)> = edges
                 .iter()
                 .filter(|e| cap_of(e, dst) >= level)
-                .filter(|e| e.to != my_peer_id)
+                .filter(|e| e.to != my_peer_id && (e.from != my_peer_id || e.to == from_hop))
                 .map(|e| (e.from, e.to, base_of(e, util_of(e, dst))))
                 .collect();
-            let reached = dijkstra_peer_edges(&weighted, from_hop);
-            if let Some(&(dist, _, _)) = reached.get(&dst) {
+            let reached = dijkstra_peer_edges(&weighted, my_peer_id);
+            if let Some(&(dist, _, hops)) = reached.get(&dst) {
                 let total = dist.saturating_add(penalty_of(level));
-                min_total = Some(min_total.map_or(total, |m| m.min(total)));
+                min_total = Some(min_total.map_or((total, hops), |m: (i64, usize)| m.min((total, hops))));
             }
         }
         min_total
@@ -843,10 +860,13 @@ impl OspfRouteTable {
         &self,
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
-        policy: NextHopPolicy,
+        cost_mode: Option<RouteCostMode>,
         cost_calc: &T,
     ) {
         let version = snapshot.version;
+        if cost_mode != Some(RouteCostMode::MinLatency) && !self.pending_latency.is_empty() {
+            self.pending_latency.clear();
+        }
         self.sync_suppressed_peer_ids(snapshot);
         let lookup = snapshot.lookup();
 
@@ -879,24 +899,12 @@ impl OspfRouteTable {
             return;
         }
 
-        if matches!(policy, NextHopPolicy::LeastHop) {
-            self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
-        } else {
-            // Mode selection (console-selectable, hot-reloadable with the
-            // routing weights). LeastHop mode keeps the legacy least-cost
-            // builder; Smart and MinLatency use their dedicated builders.
-            match crate::peers::link_policy::routing_weights().cost_mode {
-                RouteCostMode::Smart => {
-                    self.gen_next_hop_map_smart(my_peer_id, &smart_edges, version)
-                }
-                RouteCostMode::MinLatency => {
-                    self.gen_next_hop_map_min_latency(my_peer_id, &smart_edges, version)
-                }
-                RouteCostMode::LeastHop => {
-                    self.gen_next_hop_map_with_least_cost(&graph, &start_node, version)
-                }
-            }
-        };
+        match cost_mode {
+            None => self.gen_next_hop_map_with_least_hop(&graph, &start_node, version),
+            Some(RouteCostMode::Smart) => self.gen_next_hop_map_smart(my_peer_id, &smart_edges, version),
+            Some(RouteCostMode::MinLatency) => self.gen_next_hop_map_min_latency(my_peer_id, &smart_edges, version),
+            Some(RouteCostMode::LeastHop) => self.gen_next_hop_map_with_least_cost(&graph, &start_node, version),
+        }
 
         let mut new_cidr_prefix_trie = PrefixMap::new();
         let mut new_cidr_v6_prefix_trie = PrefixMap::new();
@@ -3732,14 +3740,18 @@ impl PeerRouteServiceImpl {
         self.route_table.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
-            NextHopPolicy::LeastHop,
+            None,
             calc_locked.as_ref().unwrap(),
         );
 
         self.route_table_with_cost.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
-            NextHopPolicy::LeastCost,
+            Some(if self.context.packet_policy().latency_first {
+                RouteCostMode::MinLatency
+            } else {
+                crate::peers::link_policy::routing_weights().cost_mode
+            }),
             calc_locked.as_ref().unwrap(),
         );
 
@@ -5613,7 +5625,11 @@ impl PeerRoute {
                 session_mgr.sync_now("update_my_infos");
             }
 
-            if service_impl.cost_calculator_need_update() {
+            // Re-evaluate a mature proposal even if no topology event arrived.
+            if service_impl.cost_calculator_need_update()
+                || service_impl.route_table_with_cost.pending_latency.iter()
+                    .any(|entry| entry.value().1.elapsed() >= LATENCY_HOLD)
+            {
                 tracing::debug!("cost_calculator_need_update");
                 service_impl.synced_route_info.version.inc();
                 service_impl.update_route_table();
@@ -7692,6 +7708,39 @@ mod tests {
     }
 
     #[test]
+    fn min_latency_switches_between_direct_and_relay_on_rtt_change() {
+        struct Rtt(i32);
+        impl RouteCostCalculatorInterface for Rtt {
+            fn link_latency_ms(&self, a: PeerId, b: PeerId) -> i32 {
+                if a.min(b) == 1 && a.max(b) == 3 { self.0 } else { 5 }
+            }
+        }
+        let mut snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3)],
+            conn_map: vec![connected(1, [2, 3]), connected(2, [1, 3]), connected(3, [1, 2])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let table = OspfRouteTable::new();
+        let update = |snapshot: &mut OspfRouteSnapshot, direct| {
+            table.build_from_snapshot(1, snapshot, Some(RouteCostMode::MinLatency), &Rtt(direct));
+            snapshot.version += 1;
+            let route = table.get_next_hop(3).unwrap();
+            (route.next_hop_peer_id, route.path_len, route.path_latency)
+        };
+        assert_eq!(update(&mut snapshot, 9), (3, 1, 9));
+        assert_eq!(update(&mut snapshot, 100), (3, 1, 100));
+        assert_eq!(update(&mut snapshot, 9), (3, 1, 9));
+        assert!(!table.pending_latency.contains_key(&3));
+        assert_eq!(update(&mut snapshot, 11), (3, 1, 11));
+        table.pending_latency.get_mut(&3).unwrap().1 = Instant::now() - LATENCY_HOLD;
+        assert_eq!(update(&mut snapshot, 11), (2, 2, 10));
+        assert_eq!(update(&mut snapshot, 9), (2, 2, 10));
+        snapshot.conn_map = vec![connected(1, [3]), connected(3, [1])];
+        assert_eq!(update(&mut snapshot, 9), (3, 1, 9));
+    }
+
+    #[test]
     fn builds_next_hop_and_proxy_lookup_from_snapshot() {
         let mut remote_proxy_peer = peer(3);
         remote_proxy_peer
@@ -7710,7 +7759,7 @@ mod tests {
         table.build_from_snapshot(
             1,
             &snapshot,
-            NextHopPolicy::LeastHop,
+            None,
             &DefaultRouteCostCalculator,
         );
 

@@ -32,7 +32,10 @@
       </v-btn-toggle>
     </div>
     <v-card ref="cardEl" class="pa-2 topology-card">
-      <div v-show="viewMode !== 'traffic' && viewMode !== 'latency' && viewMode !== 'loss' && viewMode !== 'geo'" ref="chartEl" class="topology-chart"></div>
+      <div v-show="viewMode === 'detail' || viewMode === 'circle'" class="topology-chart">
+        <canvas v-show="viewMode === 'detail'" ref="linkCanvas" class="link-layer"></canvas>
+        <div ref="chartEl" class="chart-layer"></div>
+      </div>
       <GeoGlobe v-if="viewMode === 'geo'" :geo="geoModel" @select-city="openGeoCity" />
       <div v-if="viewMode === 'traffic' || viewMode === 'latency' || viewMode === 'loss'" class="matrix-view">
         <div class="matrix-inner">
@@ -84,6 +87,7 @@
           <template v-if="routePath.length">
             路由路径 ({{ routePath.length - 1 }} 跳 / {{ routeLatency != null ? routeLatency.toFixed(2) + ' ms' : '-' }})
           </template>
+          <template v-else-if="routeEnd != null">{{ routePending ? '正在查询路径…' : '暂无完整路由上报' }}</template>
           <template v-else>{{ routeStart == null ? '点击起点节点' : '点击终点节点' }}</template>
           <v-btn size="x-small" variant="text" class="ml-2" @click="toggleRoute">清除</v-btn>
         </div>
@@ -242,7 +246,14 @@ let metrics = {}
 let layout = {}
 let layoutTarget = null
 let layoutMeta = null
+const linkCanvas = ref(null)
 let edgeHitCache = []
+let hasActiveLinks = false
+// Dashing hundreds of long curves is expensive even when Path2D is cached.
+const MAX_ANIMATED_LINKS = 300
+let renderFrame = 0
+let hoverFrame = 0
+let layoutMoving = false
 let width = 1200
 let height = 640
 const networkFilter = ref(null)
@@ -270,7 +281,6 @@ let flowTimer = null
 let flowOffset = 0
 let nodesTimer = null
 let refreshTick = 0
-let lastSampleTs = 0
 // peer_id -> last seen node object; offline nodes keep their matrix/ring slot
 const knownNodes = new Map()
 const prevTraffic = new Map()
@@ -703,6 +713,7 @@ function spectralOrder(nodes, edges) {
 
 function refreshNetworkOptions(nodes) {
   const names = [...new Set((nodes || []).map((n) => n.network_name).filter(Boolean))].sort()
+  if (networkPicked && networkFilter.value) return
   networkOptions.value = [{ title: '全部网络', value: '' }, ...names.map((name) => ({ title: name, value: name }))]
   if (networkPicked) return
   const counts = new Map()
@@ -715,11 +726,14 @@ function refreshNetworkOptions(nodes) {
   for (const [name, count] of counts) {
     if (count > bestCount) { best = name; bestCount = count }
   }
-  networkPicked = true
-  if (best) networkFilter.value = best
+  if (best) {
+    networkPicked = true
+    networkFilter.value = best
+  }
 }
 
 function toggleRoute() {
+  cancelRouteRequest()
   routeMode.value = !routeMode.value
   routeStart.value = null
   routeEnd.value = null
@@ -729,6 +743,7 @@ function toggleRoute() {
 }
 
 function pickRouteNode(n) {
+  cancelRouteRequest()
   if (routeStart.value == null) {
     routeStart.value = n.peer_id
     routeEnd.value = null
@@ -746,66 +761,41 @@ function pickRouteNode(n) {
   apply()
 }
 
-function computeRoute() {
-  const from = routeStart.value
-  const to = routeEnd.value
-  if (from == null || to == null) return
-  // 真实转发路径：按各节点实际 OSPF 路由表逐跳查 next_hop，与数据面转发一致。
-  // 后端不可用或无快照时退回图上 BFS 估算。
-  fetch(`/api/board/route-path?from=${from}&to=${to}`)
-    .then((r) => (r.ok ? r.json() : null))
-    .then((data) => {
-      if (data && data.ok && Array.isArray(data.path) && data.path.length) {
-        routePath.value = data.path
-        let total = 0
-        let count = 0
-        for (let i = 1; i < data.path.length; i++) {
-          const m = metrics[keyOf(data.path[i - 1], data.path[i])]
-          if (m && m.latency_ms != null) { total += Number(m.latency_ms); count++ }
-        }
-        routeLatency.value = count ? total : null
-        return
-      }
-      computeRouteBfs(from, to)
-    })
-    .catch(() => computeRouteBfs(from, to))
+const routePending = ref(false)
+let routeRequest
+
+function cancelRouteRequest() {
+  routeRequest?.abort()
+  routeRequest = null
+  routePending.value = false
 }
 
-function computeRouteBfs(from, to) {
-  if (from == null || to == null) return
-  const adj = new Map()
-  for (const e of graph.edges || []) {
-    if (!adj.has(e.a)) adj.set(e.a, [])
-    if (!adj.has(e.b)) adj.set(e.b, [])
-    adj.get(e.a).push(e.b)
-    adj.get(e.b).push(e.a)
+async function computeRoute() {
+  const from = routeStart.value
+  const to = routeEnd.value
+  if (from == null || to == null || routeRequest) return
+  const controller = new AbortController()
+  routeRequest = controller
+  routePending.value = true
+  const query = new URLSearchParams({ from, to })
+  if (networkFilter.value) query.set('network', networkFilter.value)
+  let path = []
+  try {
+    const res = await fetch(`/api/board/route-path?${query}`, { signal: controller.signal })
+    const data = res.ok ? await res.json() : null
+    if (data?.ok && Array.isArray(data.path)) path = data.path
+  } catch {
+    // An unreported route cannot be inferred from the fewest-hop graph.
   }
-  const prev = new Map([[from, null]])
-  const queue = [from]
-  while (queue.length) {
-    const cur = queue.shift()
-    if (cur === to) break
-    for (const next of adj.get(cur) || []) {
-      if (prev.has(next)) continue
-      prev.set(next, cur)
-      queue.push(next)
-    }
-  }
-  if (!prev.has(to)) {
-    routePath.value = []
-    return
-  }
-  const path = []
-  for (let p = to; p != null; p = prev.get(p)) path.push(p)
-  path.reverse()
-  routePath.value = path
-  let total = 0
-  let count = 0
-  for (let i = 1; i < path.length; i++) {
-    const m = metrics[keyOf(path[i - 1], path[i])]
-    if (m && m.latency_ms != null) { total += Number(m.latency_ms); count++ }
-  }
-  routeLatency.value = count ? total : null
+  if (controller.signal.aborted) return
+  routeRequest = null
+  routePending.value = false
+  const changed = path.length !== routePath.value.length || path.some((id, i) => routePath.value[i] !== id)
+  if (changed) routePath.value = path
+  const delays = path.slice(1).map((id, i) => metrics[keyOf(path[i], id)]?.latency_ms)
+  routeLatency.value = delays.length && delays.every(Number.isFinite)
+    ? delays.reduce((sum, ms) => sum + ms, 0) : null
+  if (changed) apply()
 }
 
 function refreshIsolated() {
@@ -901,8 +891,18 @@ const GROUP_ORDER = ['cn', 'ix-sh', 'ix-sz', 'overseas']
 /** Cluster layout: one ring per p2p group, regions ordered by connectivity so
  *  bridge groups (e.g. the IX sites) end up between the groups they connect. */
 let layoutSig = ''
-let pathCache = new Map()
-let pathVersion = 0
+// Cache in world coordinates. Pan, zoom and metrics never change the curves.
+const pathCache = new Map()
+let refinementFrame = 0
+let pendingCurves = []
+let lastRefinementPaint = 0
+
+function invalidateCurves() {
+  pathCache.clear()
+  pendingCurves = []
+  cancelAnimationFrame(refinementFrame)
+  refinementFrame = 0
+}
 
 /** Cluster layout: one column-pair per p2p_group, ordered by external neighbours. */
 function computeLayout(force = false) {
@@ -913,10 +913,10 @@ function computeLayout(force = false) {
     Math.round(width),
     Math.round(height),
     nodes.map((n) => `${n.peer_id}:${groupOf(n)}`).sort().join(','),
-    edges.map((e) => keyOf(e.a, e.b)).sort().join(','),
   ].join('|')
   if (!force && sig === layoutSig && Object.keys(layout).length) return false
   layoutSig = sig
+  invalidateCurves()
   if (!nodes.length) {
     layoutTarget = {}
     layout = {}
@@ -1366,8 +1366,6 @@ function computeLayout(force = false) {
     if (!moved) break
   }
 
-  pathVersion += 1
-  pathCache = new Map()
   layoutTarget = pos
   const next = {}
   for (const n of nodes) {
@@ -1497,14 +1495,14 @@ function routeIntraLink(p0, n0, p1, n1, off, rects, idA, idB) {
   return simple
 }
 
-function cubicHitCount(p0, c1, c2, p1, rects, idA, idB) {
+function cubicHitCount(p0, c1, c2, p1, rects, idA, idB, limit = Infinity) {
   let hits = 0
   for (let i = 1; i < 26; i++) {
     const pt = bezierPoint(p0, c1, c2, p1, i / 26)
     for (const r of rects) {
       if (r.id === idA || r.id === idB) continue
       if (pt.x > r.x && pt.x < r.x + r.w && pt.y > r.y && pt.y < r.y + r.h) {
-        hits++
+        if (++hits > limit) return hits
         break
       }
     }
@@ -1515,7 +1513,7 @@ function cubicHitCount(p0, c1, c2, p1, rects, idA, idB) {
 // Exactly two control points, both on the port normals. If the direct cubic
 // would touch a card, the port position along the card edge and the normal
 // extensions are adjusted until the curve clears every card.
-function pickCubic(a, b, na, nb, rects, idA, idB) {
+function pickCubic(a, b, rects, idA, idB) {
   const baseAxis = Math.abs(b.x - a.x) >= Math.abs(b.y - a.y) ? 'h' : 'v'
   const seg = Math.hypot(b.x - a.x, b.y - a.y)
   const off = Math.min(160, seg * 0.36)
@@ -1541,6 +1539,7 @@ function pickCubic(a, b, na, nb, rects, idA, idB) {
   }
   // fast path: natural anchors on the chord's dominant axis
   let best = make(baseAxis, baseAxis, 0, 0, 1, 1)
+  if (!rects) return best
   best.hits = cubicHitCount(best.p0, best.c1, best.c2, best.p1, rects, idA, idB)
   best.cost = best.hits * 100
   if (best.hits === 0) return best
@@ -1550,10 +1549,13 @@ function pickCubic(a, b, na, nb, rects, idA, idB) {
         for (const s1 of [0, -20, 20]) {
           for (const fa of [1, 1.4, 0.65]) {
             for (const fb of [1, 1.4, 0.65]) {
-              const cand = make(axis0, axis1, s0, s1, fa, fb)
-              cand.hits = cubicHitCount(cand.p0, cand.c1, cand.c2, cand.p1, rects, idA, idB)
               const axisPenalty = (axis0 === baseAxis ? 0 : 0.15) + (axis1 === baseAxis ? 0 : 0.15)
-              const cost = cand.hits * 100 + axisPenalty + Math.abs(fa - 1) + Math.abs(fb - 1) + (Math.abs(s0) + Math.abs(s1)) / 80
+              const penalty = axisPenalty + Math.abs(fa - 1) + Math.abs(fb - 1) + (Math.abs(s0) + Math.abs(s1)) / 80
+              if (penalty >= best.cost) continue
+              const cand = make(axis0, axis1, s0, s1, fa, fb)
+              const limit = Math.ceil((best.cost - penalty) / 100) - 1
+              cand.hits = cubicHitCount(cand.p0, cand.c1, cand.c2, cand.p1, rects, idA, idB, limit)
+              const cost = cand.hits * 100 + penalty
               if (cost < best.cost) {
                 best = cand
                 best.cost = cost
@@ -1951,6 +1953,93 @@ function groupHoverAt(x, y) {
   }
 }
 
+function setCurve(curve, { p0, c1, c2, p1 }) {
+  const path = new Path2D()
+  path.moveTo(p0.x, p0.y)
+  path.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, p1.x, p1.y)
+  curve.path = path
+  curve.left = Math.min(p0.x, c1.x, c2.x, p1.x)
+  curve.right = Math.max(p0.x, c1.x, c2.x, p1.x)
+  curve.top = Math.min(p0.y, c1.y, c2.y, p1.y)
+  curve.bottom = Math.max(p0.y, c1.y, c2.y, p1.y)
+}
+
+// Show natural curves immediately. Spread obstacle avoidance over short slices
+// so even a full mesh leaves time for pointer input between batches.
+function refineCurves(now) {
+  refinementFrame = 0
+  if (viewMode.value !== 'detail' || pan || drag || groupDrag || layoutMoving) return
+  const deadline = performance.now() + 4
+  while (pendingCurves.length) {
+    const { curve, a, b, rects, idA, idB } = pendingCurves.pop()
+    setCurve(curve, pickCubic(a, b, rects, idA, idB))
+    if (performance.now() >= deadline) break
+  }
+  if (!pendingCurves.length || now - lastRefinementPaint >= 100) {
+    drawLinks()
+    lastRefinementPaint = now
+  }
+  if (pendingCurves.length) refinementFrame = requestAnimationFrame(refineCurves)
+}
+
+function drawLinks() {
+  const canvas = linkCanvas.value
+  if (!canvas || !chart || viewMode.value !== 'detail') return
+  const w = chart.getWidth()
+  const h = chart.getHeight()
+  const dpr = Math.min(2, window.devicePixelRatio || 1)
+  if (canvas.width !== Math.round(w * dpr)) canvas.width = Math.round(w * dpr)
+  if (canvas.height !== Math.round(h * dpr)) canvas.height = Math.round(h * dpr)
+  const ctx = canvas.getContext('2d')
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.save()
+  const scale = view.scale
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * view.tx, dpr * view.ty)
+  ctx.lineCap = 'round'
+  const tl = toWorld(-6, -6)
+  const br = toWorld(w + 6, h + 6)
+  const visible = []
+  let activeCount = 0
+  for (const edge of edgeHitCache) {
+    const c = edge.curve
+    if (c.right < tl.x || c.left > br.x || c.bottom < tl.y || c.top > br.y) continue
+    visible.push(edge)
+    if (edge.active) activeCount++
+  }
+  const animate = activeCount <= MAX_ANIMATED_LINKS && !pan && !drag && !groupDrag && !layoutMoving
+  hasActiveLinks = animate && activeCount > 0
+  const dash = [8 / scale, 6 / scale]
+  let dashed = false
+  for (const edge of visible) {
+    const useDash = animate && edge.active
+    if (useDash !== dashed) {
+      dashed = useDash
+      ctx.setLineDash(dashed ? dash : [])
+      ctx.lineDashOffset = dashed ? -flowOffset / scale : 0
+    }
+    ctx.strokeStyle = edge.color
+    ctx.lineWidth = edge.lineWidth / scale
+    ctx.globalAlpha = edge.opacity
+    ctx.stroke(edge.curve.path)
+  }
+  ctx.restore()
+}
+
+function hitLink(x, y) {
+  const ctx = linkCanvas.value?.getContext('2d')
+  if (!ctx) return null
+  const p = toWorld(x, y)
+  const pad = 9 / view.scale
+  ctx.lineWidth = 2 * pad
+  for (let i = edgeHitCache.length - 1; i >= 0; i--) {
+    const edge = edgeHitCache[i]
+    const c = edge.curve
+    if (p.x < c.left - pad || p.x > c.right + pad || p.y < c.top - pad || p.y > c.bottom + pad) continue
+    if (ctx.isPointInStroke(c.path, p.x, p.y)) return edge
+  }
+  return null
+}
+
 function buildDetailOption() {
   const nodes = graph.nodes || []
   const edges = graph.edges || []
@@ -1967,17 +2056,20 @@ function buildDetailOption() {
       return { id: n.peer_id, x: p.x - box.w / 2 - 8, y: p.y - box.h / 2 - 8, w: box.w + 16, h: box.h + 16 }
     })
   const edgeData = []
+  const byId = new Map(nodes.map(n => [n.peer_id, n]))
+  const moving = drag || groupDrag || layoutMoving
   for (const e of edges) {
     const a = layout[e.a]
     const b = layout[e.b]
     if (!a || !b) continue
-    const na = (graph.nodes || []).find((n) => n.peer_id === e.a)
-    const nb = (graph.nodes || []).find((n) => n.peer_id === e.b)
+    const na = byId.get(e.a)
+    const nb = byId.get(e.b)
     const ga = na ? groupOf(na) : ''
     const gb = nb ? groupOf(nb) : ''
     const cross = ga !== gb
     const relay = isRelayGroup(ga) || isRelayGroup(gb)
-    const m = metrics[keyOf(e.a, e.b)] || {}
+    const key = keyOf(e.a, e.b)
+    const m = metrics[key] || {}
     const tunnels = m.tunnels && m.tunnels.length
       ? m.tunnels
       : [{
@@ -1988,37 +2080,29 @@ function buildDetailOption() {
           rx_bps: m.rx_bps,
           tx_bps: m.tx_bps,
         }]
-    // exactly two control points on the port normals; the port position along
-    // the card edge may shift so the curve never touches another card
-    const chosen = pickCubic(a, b, na, nb, rects, e.a, e.b)
-    const p0 = chosen.p0
-    const p1 = chosen.p1
-    const c1 = chosen.c1
-    const c2 = chosen.c2
-    const mid = toScreen(bezierPoint(p0, c1, c2, p1, 0.5))
-    const sp0 = toScreen(p0)
-    const sc1 = toScreen(c1)
-    const sc2 = toScreen(c2)
-    const sp1 = toScreen(p1)
-    const hitPts = []
-    for (let i = 0; i <= 20; i++) {
-      const pt = toScreen(bezierPoint(p0, c1, c2, p1, i / 20))
-      hitPts.push([pt.x, pt.y])
+    let curve = pathCache.get(key)
+    if (!curve) {
+      curve = {}
+      const natural = pickCubic(a, b, null, e.a, e.b)
+      setCurve(curve, natural)
+      if (!moving) {
+        pathCache.set(key, curve)
+        if (cubicBlocked(natural.p0, natural.c1, natural.c2, natural.p1, rects, e.a, e.b)) {
+          pendingCurves.push({ curve, a, b, rects, idA: e.a, idB: e.b })
+        }
+      }
     }
     const bw = (m.rx_bps || 0) + (m.tx_bps || 0)
     const active = bw >= 1024
-    const onRoute = routeEdges.has(keyOf(e.a, e.b))
+    const onRoute = routeEdges.has(key)
     const lineWidth = (relay ? 1.5 : 1) + (active ? Math.min(3.5, Math.log10(1 + bw / 1024) * 1.4) : 0) + (onRoute ? 1.8 : 0)
     const opacity = onRoute ? 1 : relay ? 0.95 : cross ? 0.6 : 0.36
     edgeData.push({
       a: e.a,
       b: e.b,
-      p0: sp0,
-      c1: sc1,
-      c2: sc2,
-      p1: sp1,
-      points: hitPts,
-      mid,
+      curve,
+      a_uuid: e.a_uuid,
+      b_uuid: e.b_uuid,
       tunnels,
       samples: m.samples || [],
       latency: m.latency_ms,
@@ -2028,13 +2112,20 @@ function buildDetailOption() {
       bw,
       color: lossColor(m.loss_pct),
       network_name: e.network_name || '',
+      onRoute,
       active,
       lineWidth,
       opacity,
     })
   }
 
+  // Draw the selected route last so dense traffic cannot obscure it.
+  if (routeEdges.size) edgeData.sort((a, b) => Number(a.onRoute) - Number(b.onRoute))
   edgeHitCache = edgeData
+  drawLinks()
+  if (pendingCurves.length && !refinementFrame && !moving && !pan) {
+    refinementFrame = requestAnimationFrame(refineCurves)
+  }
   const groupNames = [...new Set(nodes.map(groupOf))].sort()
   const groupColor = new Map(groupNames.map((g, i) => [g, GROUP_PALETTE[i % GROUP_PALETTE.length]]))
   const boxes = []
@@ -2231,46 +2322,6 @@ function buildDetailOption() {
         },
       },
       {
-        id: 'edges',
-        type: 'custom',
-        coordinateSystem: 'none',
-        // links are routed around cards; below the card layer as a safety net
-        z: 1,
-        data: edgeData,
-        renderItem: (params, api) => {
-          const d = edgeData[params.dataIndex]
-          const shape = {
-            x1: d.p0.x, y1: d.p0.y,
-            cpx1: d.c1.x, cpy1: d.c1.y,
-            cpx2: d.c2.x, cpy2: d.c2.y,
-            x2: d.p1.x, y2: d.p1.y,
-          }
-          return {
-            type: 'group',
-            children: [
-              {
-                type: 'bezierCurve',
-                shape,
-                style: { stroke: 'rgba(0,0,0,0.001)', lineWidth: 18, fill: 'none' },
-              },
-              {
-                type: 'bezierCurve',
-                shape,
-                style: {
-                  stroke: d.color,
-                  lineWidth: d.lineWidth,
-                  fill: 'none',
-                  lineDash: d.active ? [8, 6] : undefined,
-                  lineDashOffset: d.active ? -flowOffset : 0,
-                  opacity: d.opacity ?? 0.9,
-                  lineCap: 'round',
-                },
-              },
-            ],
-          }
-        },
-      },
-      {
         id: 'nodes',
         type: 'custom',
         coordinateSystem: 'none',
@@ -2282,7 +2333,6 @@ function buildDetailOption() {
           const w = box.w * view.scale
           const h = box.h * view.scale
           const r = 12 * view.scale
-          const dark = document.querySelector('.v-application')?.classList.contains('v-theme--PurpleThemeDark')
           const children = [
             ...(d.routeStart || d.routeEnd
               ? [{
@@ -2308,7 +2358,7 @@ function buildDetailOption() {
                 fill: dark ? 'rgba(42,47,52,0.96)' : 'rgba(255,255,255,0.96)',
                 stroke: dark ? 'rgba(255,255,255,0.18)' : 'rgba(15,35,50,0.16)',
                 lineWidth: 1,
-                shadowBlur: 18,
+                shadowBlur: moving || pan ? 0 : 18,
                 shadowColor: dark ? 'rgba(0,0,0,0.35)' : 'rgba(15,35,50,0.10)',
               },
             },
@@ -3064,7 +3114,17 @@ function matrixHoverAt(x, y) {
   }
 }
 
+watch(viewMode, () => nextTick(resize))
+
 function apply() {
+  if (renderFrame) return
+  renderFrame = requestAnimationFrame(() => {
+    renderFrame = 0
+    renderChart()
+  })
+}
+
+function renderChart() {
   if (viewMode.value === 'traffic' || viewMode.value === 'latency' || viewMode.value === 'loss') {
     buildMatrixModel()
     return
@@ -3072,7 +3132,7 @@ function apply() {
   // the globe renders itself from geoModel; do not rebuild the empty echarts
   // option on every realtime tick
   if (viewMode.value === 'geo') return
-  if (!chart || chart.isDisposed?.()) return
+  if (!chart || chart.isDisposed?.() || document.hidden) return
   chart.setOption(buildOption(), true)
 }
 
@@ -3348,16 +3408,7 @@ function showHoverAt(x, y) {
       return
     }
   }
-  let best = null
-  let bestDist = 14
-  for (const e of edgeHitCache) {
-    const labelDist = Math.hypot(e.mid.x - x, e.mid.y - y)
-    if (labelDist < 20) { best = e; bestDist = labelDist; continue }
-    for (const p of e.points || []) {
-      const d = Math.hypot(p[0] - x, p[1] - y)
-      if (d < bestDist) { bestDist = d; best = e }
-    }
-  }
+  const best = hitLink(x, y)
   if (!best) {
     hover.value.visible = false
     if (hoverFocus.value != null) {
@@ -3440,11 +3491,19 @@ function setupDrag() {
     hover.value.visible = false
     hoverFocus.value = null
     zr.setCursorStyle('default')
+    if (viewMode.value === 'detail') apply()
   }
 
   zr.on('click', (e) => {
-    if (viewMode.value !== 'detail' || !routeMode.value) return
+    if (viewMode.value !== 'detail') return
     const id = hitNode(e.offsetX, e.offsetY)
+    if (!routeMode.value) {
+      if (id == null) {
+        const edge = hitLink(e.offsetX, e.offsetY)
+        if (edge) openEdge(edge)
+      }
+      return
+    }
     if (id == null) return
     const node = (graph.nodes || []).find((n) => n.peer_id === id)
     if (!node) return
@@ -3522,8 +3581,7 @@ function setupDrag() {
         layout[sid] = next
         if (layoutTarget) layoutTarget[sid] = { ...next }
       }
-      pathVersion += 1
-      pathCache = new Map()
+      invalidateCurves()
       apply()
       return
     }
@@ -3532,8 +3590,7 @@ function setupDrag() {
       const moved = { x: world.x - drag.dx, y: world.y - drag.dy }
       layout[drag.id] = moved
       if (layoutTarget) layoutTarget[drag.id] = { ...moved }
-      pathVersion += 1
-      pathCache = new Map()
+      invalidateCurves()
       apply()
       return
     }
@@ -3543,7 +3600,13 @@ function setupDrag() {
       apply()
       return
     }
-    showHoverAt(e.offsetX, e.offsetY)
+    cancelAnimationFrame(hoverFrame)
+    hoverFrame = requestAnimationFrame(() => {
+      hoverFrame = 0
+      if (viewMode.value === 'detail' && !drag && !groupDrag && !pan && !marquee) {
+        showHoverAt(e.offsetX, e.offsetY)
+      }
+    })
     zr.setCursorStyle('grab')
   })
 
@@ -3618,7 +3681,6 @@ function computeTunnelBps(key, tunnels, now, dt) {
 
 function ingestBoard(board) {
   const now = Math.floor(Date.now() / 1000)
-  const dt = lastSampleTs ? Math.max(0.5, now - lastSampleTs) : 1
   const raw = board.graph || { nodes: [], edges: [] }
   allGraph = raw
   geoModel.value = board.geo || { cities: [], links: [] }
@@ -3632,19 +3694,8 @@ function ingestBoard(board) {
   for (const [pid, rec] of knownNodes) {
     if (!present.has(pid)) rec.offline = true
   }
-  // latency/loss history is sampled from the raw board data (like the compiled build)
-  for (const e of raw.edges || []) {
-    const key = keyOf(e.a, e.b)
-    const tunnels = e.tunnels || []
-    const lat = tunnels.map((t) => t.latency_ms).filter((v) => v != null)
-    const loss = tunnels.length ? tunnels.reduce((sum, t) => sum + (t.loss_pct || 0), 0) / tunnels.length : null
-    const arr = edgeSamples[key] || (edgeSamples[key] = [])
-    arr.push({ ts: now, latency_ms: lat.length ? Math.min(...lat) : null, loss_pct: loss })
-    if (arr.length > 240) arr.splice(0, arr.length - 240)
-  }
   refreshNetworkOptions(raw.nodes)
   applyNetworkFilter()
-  if (selected.value && selected.value.kind === 'edge' && historyRange.value === 'live') syncLive()
   metrics = {}
   for (const e of raw.edges || []) {
     const key = keyOf(e.a, e.b)
@@ -3677,21 +3728,25 @@ function ingestBoard(board) {
       })),
       rx_bps: rx,
       tx_bps: tx,
-      samples: arr.slice(),
+      samples: arr,
       network_name: e.network_name || '',
     }
   }
-  lastSampleTs = now
+  for (const key of pathCache.keys()) {
+    if (!metrics[key]) pathCache.delete(key)
+  }
   refreshIsolated()
+  if (routeMode.value) computeRoute()
 }
 
 async function load(silent = false) {
   try {
-    const board = await api.boardTopology(networkFilter.value || '', drillGroup.value || '')
-    if (board && board.graph && (board.graph.nodes || []).length) {
-      const wasEmpty = !(graph.nodes || []).length
+    const network = networkFilter.value || ''
+    const board = await api.boardTopology(network, drillGroup.value || '')
+    if (network !== (networkFilter.value || '')) return
+    if (board?.graph && Array.isArray(board.graph.nodes)) {
       ingestBoard(board)
-      if (!silent || wasEmpty) computeLayout()
+      computeLayout()
       apply()
       if (selected.value && selected.value.kind === 'edge') {
         const m = metrics[keyOf(selected.value.a, selected.value.b)]
@@ -3723,6 +3778,19 @@ function stopPolling() {
   pollTimer = null
 }
 
+watch(networkFilter, () => {
+  cancelRouteRequest()
+  routeStart.value = routeEnd.value = null
+  routePath.value = []
+  routeLatency.value = null
+  if (!eventSource && !pollTimer) return
+  eventSource?.close()
+  eventSource = null
+  if (sseRetry) clearTimeout(sseRetry)
+  connectBoardEvents()
+  load()
+})
+
 function startPolling() {
   if (pollTimer) return
   pollTimer = setInterval(() => load(true), 2000)
@@ -3742,10 +3810,9 @@ function connectBoardEvents() {
     try {
       stopPolling()
       const data = JSON.parse(ev.data)
-      if (!data.graph || !(data.graph.nodes || []).length) return
-      const wasEmpty = !(graph.nodes || []).length
+      if (!Array.isArray(data.graph?.nodes)) return
       ingestBoard({ graph: data.graph, geo: data.geo })
-      if (wasEmpty) computeLayout()
+      computeLayout()
       apply()
       if (selected.value && selected.value.kind === 'edge') {
         const m = metrics[keyOf(selected.value.a, selected.value.b)]
@@ -3769,7 +3836,7 @@ function connectBoardEvents() {
 function resize() {
   if (histChart) histChart.resize()
   const box = cardEl.value?.$el || cardEl.value
-  const target = box || chartEl.value
+  const target = viewMode.value === 'detail' ? chartEl.value : box || chartEl.value
   if (!target) return
   const rect = target.getBoundingClientRect()
   width = rect.width
@@ -3788,8 +3855,6 @@ onMounted(async () => {
   width = chartEl.value.clientWidth || width
   height = chartEl.value.clientHeight || height
   chart = echarts.init(chartEl.value)
-  const seriesOf = (params) =>
-    params.seriesId || (params.seriesIndex === 1 ? 'edges' : params.seriesIndex === 2 ? 'nodes' : null)
   chart.on('click', (params) => {
     if (suppressClick) { suppressClick = false; return }
     if (viewMode.value !== 'detail') {
@@ -3797,13 +3862,10 @@ onMounted(async () => {
       return
     }
 
-    const series = seriesOf(params)
+    const series = params.seriesId
     const data = params?.data
     if (!data) return
-    if (series === 'edges') {
-      hoverFocus.value = null
-      openEdge(data)
-    } else if (series === 'nodes') {
+    if (series === 'nodes') {
       if (routeMode.value) return
       hoverFocus.value = data.peer_id
       openNode(data)
@@ -3815,6 +3877,7 @@ onMounted(async () => {
   })
 
   chartEl.value.addEventListener('mousemove', (e) => {
+    if (viewMode.value === 'detail') return
     const el = chartEl.value
     if (!el) return
     const rect = el.getBoundingClientRect()
@@ -3822,11 +3885,11 @@ onMounted(async () => {
     const localY = e.clientY - rect.top
     if (viewMode.value === 'circle') circleHoverAt(localX, localY)
     else if (viewMode.value === 'traffic' || viewMode.value === 'latency') matrixHoverAt(localX, localY)
-    else if (viewMode.value === 'detail') showHoverAt(localX, localY)
     else hover.value.visible = false
   })
   chartEl.value.addEventListener('contextmenu', (e) => e.preventDefault())
   chartEl.value.addEventListener('mouseleave', () => {
+    cancelAnimationFrame(hoverFrame)
     hover.value.visible = false
     if (!(selected.value && selected.value.kind === 'node')) hoverFocus.value = null
   })
@@ -3840,6 +3903,7 @@ onMounted(async () => {
   connectBoardEvents()
   let animTick = 0
   flowTimer = setInterval(() => {
+    if (document.hidden) return
     if (viewMode.value === 'circle') {
       flowOffset = (flowOffset + 1.5) % 12
       if (chart) chart.setOption(buildOption(), true)
@@ -3853,13 +3917,23 @@ onMounted(async () => {
     if (viewMode.value !== 'detail') return
     animTick += 1
     const moving = tickLayoutAnim()
-    if (animTick % 6 === 0) flowOffset = (flowOffset + 1.5) % 14
-    if ((moving || animTick % 6 === 0) && chart && !chart.isDisposed?.()) chart.setOption(buildOption(), true)
+    if (moving || layoutMoving) {
+      layoutMoving = moving
+      invalidateCurves()
+      apply()
+    } else if (animTick % 6 === 0 && hasActiveLinks && !renderFrame) {
+      flowOffset = (flowOffset + 1.5) % 14
+      drawLinks()
+    }
   }, 33)
   window.addEventListener('resize', resize)
 })
 
 onBeforeUnmount(() => {
+  cancelRouteRequest()
+  cancelAnimationFrame(renderFrame)
+  cancelAnimationFrame(hoverFrame)
+  invalidateCurves()
   window.removeEventListener('resize', resize)
   if (resizeObserver) resizeObserver.disconnect()
   if (eventSource) eventSource.close()
@@ -3894,7 +3968,9 @@ onBeforeUnmount(() => {
   inset: 0;
 }
 
-.topology-chart { width:100%;height:100% }
+.topology-chart { position:relative;width:100%;height:100% }
+.link-layer,.chart-layer { position:absolute;inset:0;width:100%;height:100% }
+.link-layer { pointer-events:none }
 .geo-city-list { display:flex; flex-direction:column; gap:6px }
 .geo-city-item { display:flex; flex-direction:column; align-items:flex-start; gap:2px; width:100%; text-align:left; padding:8px 10px; border-radius:8px; border:1px solid rgba(var(--v-theme-on-surface),.10); background:transparent; color:inherit; cursor:pointer }
 .geo-city-item:hover { background:rgba(var(--v-theme-on-surface),.06) }

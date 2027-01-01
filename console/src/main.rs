@@ -597,7 +597,7 @@ fn apply_metrics_to_rt(state: &AppState, node_id: &str, data: &Value) {
 }
 
 /// Expand the compact metrics wire format into the snapshot edge shape:
-/// edge = [a, b, [[latency_ms, loss_pct, rx_bytes, tx_bytes], ...]].
+/// edge = [a, b, [[latency_ms, loss_pct, rx_bytes, tx_bytes, conn_id?], ...]].
 fn expand_metrics(data: &Value) -> Value {
     let mut out = data.clone();
     let Some(instances) = out.get_mut("instances").and_then(|v| v.as_array_mut()) else {
@@ -621,6 +621,7 @@ fn expand_metrics(data: &Value) -> Value {
                         Some(json!({
                             "latency_ms": t.first().cloned().unwrap_or(Value::Null),
                             "loss_pct": t.get(1).cloned().unwrap_or(Value::Null),
+                            "conn_id": t.get(4),
                             "rx_bytes": t.get(2).cloned().unwrap_or(json!(0)),
                             "tx_bytes": t.get(3).cloned().unwrap_or(json!(0)),
                         }))
@@ -632,6 +633,43 @@ fn expand_metrics(data: &Value) -> Value {
         inst["topology"] = json!({"edges": topology_edges});
     }
     out
+}
+
+// Preserve addresses, tunnel types and probe metadata from the full snapshot.
+// Older agents send counters in connection order without a connection id.
+fn merge_link_metrics(snapshot: &mut Value, data: &Value) {
+    let Some(instances) = snapshot["instances"].as_array_mut() else { return };
+    for update in data["instances"].as_array().into_iter().flatten() {
+        let Some(inst) = instances.iter_mut().find(|i|
+            i["network_name"] == update["network_name"] && i["peer_id"] == update["peer_id"]
+        ) else { continue };
+        let Some(edges) = inst.pointer_mut("/topology/edges").and_then(Value::as_array_mut) else { continue };
+        let by_peer: HashMap<_, _> = update["topology"]["edges"].as_array().into_iter().flatten()
+            .filter_map(|e| Some(((e["a"].as_u64()?, e["b"].as_u64()?), e)))
+            .collect();
+        for edge in edges {
+            let (Some(a), Some(b)) = (edge["a"].as_u64(), edge["b"].as_u64()) else { continue };
+            let Some(metrics) = by_peer.get(&(a, b)).and_then(|e| e["tunnels"].as_array()) else { continue };
+            let Some(tunnels) = edge["tunnels"].as_array_mut() else { continue };
+            for (idx, tunnel) in tunnels.iter_mut().enumerate() {
+                let sample = match tunnel["conn_id"].as_str().filter(|id| !id.is_empty()) {
+                    Some(id) => metrics.iter().find(|t| t["conn_id"] == id),
+                    None => metrics.get(idx),
+                };
+                if let Some(sample) = sample {
+                    for key in ["latency_ms", "loss_pct", "rx_bytes", "tx_bytes"] {
+                        tunnel[key] = sample[key].clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tunnel_key(tunnel: &Value, index: usize) -> String {
+    tunnel["conn_id"].as_str().filter(|id| !id.is_empty())
+        .or_else(|| tunnel["remote_addr"].as_str())
+        .map(str::to_owned).unwrap_or_else(|| format!("t{index}"))
 }
 
 fn apply_snapshot_to_rt_inner(state: &AppState, node_id: &str, data: &Value, replace_snapshot: bool) {
@@ -728,8 +766,7 @@ fn apply_snapshot_to_rt_inner(state: &AppState, node_id: &str, data: &Value, rep
     if replace_snapshot {
         rt.snapshot = merged;
     } else if rt.snapshot.is_object() {
-        // Metrics keep the static snapshot untouched; only refresh its
-        // timestamp so persisted rows do not look stale.
+        merge_link_metrics(&mut rt.snapshot, data);
         rt.snapshot["ts"] = json!(now_ts);
     }
     if let Some(sys) = data.get("system").filter(|v| !v.is_null()) {
@@ -4189,6 +4226,7 @@ fn spawn_snapshot_flusher(state: AppState) {
 /// One sampling tick: derive per-tunnel bandwidth from the byte counters in the
 /// in-memory snapshots. Used by the background loop and by tests.
 fn sample_edge_rates_once(state: &AppState) {
+        let mut active = std::collections::HashSet::new();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -4212,11 +4250,7 @@ fn sample_edge_rates_once(state: &AppState) {
                     let pair = if a < b { (a, b) } else { (b, a) };
                     let Some(tunnels) = e.get("tunnels").and_then(|v| v.as_array()) else { continue };
                     for (idx, tunnel) in tunnels.iter().enumerate() {
-                        let ident = tunnel
-                            .get("remote_addr")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("t{}", idx));
+                        let ident = tunnel_key(tunnel, idx);
                         let rx = tunnel.get("rx_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
                         let tx = tunnel.get("tx_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
                         // The key MUST include the reporting node: both ends
@@ -4233,8 +4267,13 @@ fn sample_edge_rates_once(state: &AppState) {
                         // between. Keep the last computed rate until the
                         // counters actually change, and only decay to zero
                         // after a few seconds without any movement.
+                        active.insert(key.clone());
                         let prev = state.edge_traffic.get(&key).map(|v| *v);
                         match prev {
+                            Some((_, prx, ptx)) if rx < prx || tx < ptx => {
+                                state.edge_rates.insert(key.clone(), (0.0, 0.0));
+                                state.edge_traffic.insert(key, (now_ms, rx, tx));
+                            }
                             Some((ts, prx, ptx)) if rx > prx || tx > ptx => {
                                 let elapsed = ((now_ms - ts) as f64 / 1000.0).max(0.2);
                                 let drx = rx.saturating_sub(prx) as f64 / elapsed;
@@ -4255,6 +4294,9 @@ fn sample_edge_rates_once(state: &AppState) {
                 }
             }
         }
+        // A reconnect creates a new connection id. Retire its old counters.
+        state.edge_traffic.retain(|key, _| active.contains(key));
+        state.edge_rates.retain(|key, _| active.contains(key));
 }
 
 fn spawn_edge_rate_sampler(state: AppState) {
@@ -4584,11 +4626,7 @@ async fn topology_payload(state: &AppState, net_filter: Option<&str>, group_filt
             .to_string();
         if let Some(tunnels) = edge.get_mut("tunnels").and_then(|v| v.as_array_mut()) {
             for (idx, tunnel) in tunnels.iter_mut().enumerate() {
-                let ident = tunnel
-                    .get("remote_addr")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("t{}", idx));
+                let ident = tunnel_key(tunnel, idx);
                 let key = format!("{}|{}|{}|{}|{}", network, a, b, reporter, ident);
                 let (rx_bps, tx_bps) = state.edge_rates.get(&key).map(|v| *v).unwrap_or((0.0, 0.0));
                 edge_rx += rx_bps;
@@ -4954,67 +4992,48 @@ struct RoutePathQuery {
     from: u32,
     /// Destination peer id.
     to: u32,
+    network: Option<String>,
 }
 
-/// Real forwarding path between two peers, walked hop by hop through each
-/// node's ACTUAL OSPF route table from its latest snapshot. Forwarding is a
-/// per-node next-hop lookup, so following next_hop_peer_id reproduces exactly
-/// what data traffic does — unlike a frontend BFS over the metrics graph.
+/// Walk the selected OSPF next hops from fresh reports in one network.
+/// This is the reported route, not a packet trace during failover.
 async fn board_route_path(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<RoutePathQuery>,
 ) -> Json<Value> {
     let now_ts = now();
-    let mut own_peer: HashMap<String, u32> = HashMap::new();
-    let mut routes: HashMap<String, HashMap<u32, u32>> = HashMap::new();
+    // Each instance has its own table, even when one agent owns several networks.
+    let mut tables = HashMap::new();
+    let mut network = q.network.filter(|n| !n.is_empty());
     for entry in state.node_rt.iter() {
-        if rt_status(entry.value(), now_ts) != "online" {
-            continue;
-        }
-        let value = entry.value().snapshot.clone();
-        for inst in value.get("instances").and_then(|v| v.as_array()).into_iter().flatten() {
-            let Some(topo) = inst.get("topology") else { continue };
-            let mut table: HashMap<u32, u32> = HashMap::new();
-            for n in topo.get("nodes").and_then(|v| v.as_array()).into_iter().flatten() {
-                let Some(peer_id) = n.get("peer_id").and_then(|v| v.as_u64()).map(|v| v as u32)
-                else {
-                    continue;
-                };
-                if n.get("local").and_then(|v| v.as_bool()) == Some(true) {
-                    own_peer.insert(entry.key().clone(), peer_id);
-                }
-                if let Some(nh) = n.get("next_hop_peer_id").and_then(|v| v.as_u64()) {
-                    table.insert(peer_id, nh as u32);
-                }
+        if rt_status(entry.value(), now_ts) != "online" { continue; }
+        for inst in entry.snapshot["instances"].as_array().into_iter().flatten() {
+            let name = inst["network_name"].as_str().unwrap_or_default();
+            let Some(nodes) = inst["topology"]["nodes"].as_array() else { continue };
+            let Some(local) = nodes.iter().find(|n| n["local"] == true)
+                .and_then(|n| n["peer_id"].as_u64()) else { continue };
+            let next = nodes.iter().find(|n| n["peer_id"] == q.to)
+                .and_then(|n| n["next_hop_peer_id"].as_u64());
+            if local == q.from as u64 && network.is_none() && next.is_some() {
+                network = Some(name.to_owned());
             }
-            routes.insert(entry.key().clone(), table);
+            if let Some(next) = next {
+                tables.entry(name.to_owned()).or_insert_with(HashMap::new)
+                    .insert(local as u32, next as u32);
+            }
         }
     }
-    let Some(from_node) = own_peer.iter().find(|(_, p)| **p == q.from).map(|(n, _)| n.clone()) else {
-        return Json(json!({ "ok": false, "error": "source node has no fresh snapshot" }));
-    };
     let mut path = vec![q.from];
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(q.from);
-    let mut current_node = from_node;
-    let mut ok = false;
-    for _ in 0..16 {
-        let Some(table) = routes.get(&current_node) else { break };
-        let Some(next) = table.get(&q.to).copied() else { break };
-        if visited.contains(&next) {
-            break;
+    if let Some(table) = network.and_then(|name| tables.get(&name)) {
+        let mut current = q.from;
+        while current != q.to {
+            let Some(&next) = table.get(&current) else { break };
+            if path.contains(&next) { break; }
+            path.push(next);
+            current = next;
         }
-        path.push(next);
-        visited.insert(next);
-        if next == q.to {
-            ok = true;
-            break;
-        }
-        let Some(node) = own_peer.iter().find(|(_, p)| **p == next).map(|(n, _)| n.clone()) else {
-            break;
-        };
-        current_node = node;
     }
+    let ok = path.last() == Some(&q.to);
     Json(json!({ "ok": ok, "path": path }))
 }
 
@@ -5679,6 +5698,58 @@ mod runtime_tests {
                 }
             }]
         })
+    }
+
+    #[tokio::test]
+    async fn compact_metrics_refresh_tunnels_and_edge_rates() {
+        let state = test_state().await;
+        let mut snapshot = frame(100);
+        let tunnels = snapshot.pointer_mut("/instances/0/topology/edges/0/tunnels").unwrap();
+        tunnels[0]["conn_id"] = json!("tcp1");
+        tunnels.as_array_mut().unwrap().push(json!({
+            "conn_id": "tcp2", "rx_bytes": 30, "tx_bytes": 20,
+            "remote_addr": "tcp://10.1.0.2:11011"
+        }));
+        apply_snapshot_to_rt(&state, "n1", &snapshot);
+        sample_edge_rates_once(&state);
+        let metrics = expand_metrics(&json!({"instances": [{
+            "network_name": "netA", "peer_id": 11,
+            "edges": [[11, 22, [[20, 0, 30, 20, "tcp2"], [7, 1, 300, 150, "tcp1"]]]]
+        }]}));
+        apply_metrics_to_rt(&state, "n1", &metrics);
+        sample_edge_rates_once(&state);
+        let topo = topology_payload(&state, Some("netA"), None).await;
+        let edge = &topo["graph"]["edges"][0];
+        assert_eq!(edge["tunnels"][0]["type"], "tcp");
+        assert_eq!(edge["tunnels"][0]["rx_bytes"], 300);
+        assert_eq!(edge["tunnels"][1]["rx_bytes"], 30);
+        assert_eq!(edge["latency_ms"].as_f64(), Some(7.0));
+        assert!(edge["rx_bps"].as_f64().unwrap() > 0.0);
+        assert!(edge["tx_bps"].as_f64().unwrap() > 0.0);
+        assert_eq!(edge["tunnels"][1]["rx_bps"].as_f64(), Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn route_path_tracks_changes_per_network() {
+        let state = test_state().await;
+        let instance = |network: &str, src: u32, hop: u32| json!({
+            "network_name": network, "peer_id": src, "topology": {"nodes": [
+                {"local": true, "peer_id": src},
+                {"peer_id": 33, "next_hop_peer_id": hop}
+            ]}
+        });
+        let query = || axum::extract::Query(RoutePathQuery {
+            network: Some("netA".into()), from: 11, to: 33,
+        });
+        apply_snapshot_to_rt(&state, "n1", &json!({"instances": [
+            instance("netA", 11, 22), instance("netB", 11, 33)
+        ]}));
+        apply_snapshot_to_rt(&state, "n2", &json!({"instances": [instance("netA", 22, 33)]}));
+        let Json(result) = board_route_path(State(state.clone()), query()).await;
+        assert_eq!(result["path"], json!([11, 22, 33]));
+        apply_snapshot_to_rt(&state, "n1", &json!({"instances": [instance("netA", 11, 33)]}));
+        let Json(result) = board_route_path(State(state), query()).await;
+        assert_eq!(result["path"], json!([11, 33]));
     }
 
     #[tokio::test]
