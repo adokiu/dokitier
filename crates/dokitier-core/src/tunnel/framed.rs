@@ -9,8 +9,8 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{Sink, Stream};
 use pin_project_lite::pin_project;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::io::poll_write_buf;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::io::{poll_read_buf, poll_write_buf};
 use zerocopy::FromBytes as _;
 
 use crate::{
@@ -19,6 +19,10 @@ use crate::{
     },
     tunnel::{SinkError, SinkItem, StreamItem, TunnelError},
 };
+
+// Read several frames per poll even for QUIC's small per-frame limit.
+// Large TCP frames grow on demand instead of reserving 128 KiB per idle reader.
+const READ_BLOCK: usize = 32 * 1024;
 
 pub const TCP_MTU_BYTES: usize = 128 * 1024;
 
@@ -51,7 +55,7 @@ impl<R> FramedReader<R> {
     ) -> Self {
         Self {
             reader,
-            buf: BytesMut::with_capacity(max_packet_size),
+            buf: BytesMut::new(),
             max_packet_size,
             _associate_data: associate_data,
             error: None,
@@ -110,19 +114,13 @@ where
                 return Poll::Ready(Some(packet));
             }
 
-            reserve_buf(this.buf, *this.max_packet_size, *this.max_packet_size * 2);
-
-            let cap = this.buf.capacity() - this.buf.len();
-            let buf = this.buf.chunk_mut().as_mut_ptr();
-            let buf = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-            let mut buf = ReadBuf::new(buf);
-
-            let ret = ready!(this.reader.as_mut().poll_read(cx, &mut buf));
-            let len = buf.filled().len();
-            unsafe { this.buf.advance_mut(len) };
-
-            match ret {
-                Ok(_) if len == 0 => return Poll::Ready(None),
+            // split_to() leaves the rest of the allocation available for the
+            // next read. Refill based on spare space, not the legal frame size.
+            if this.buf.capacity() - this.buf.len() < 2048 {
+                this.buf.reserve(READ_BLOCK);
+            }
+            match ready!(poll_read_buf(this.reader.as_mut(), cx, this.buf)) {
+                Ok(0) => return Poll::Ready(None),
                 Ok(_) => {}
                 Err(error) => return Poll::Ready(Some(Err(TunnelError::IOError(error)))),
             }
@@ -152,12 +150,14 @@ impl ZCPacketToBytes for TcpZCPacketToBytes {
 
 struct SendBufs {
     bufs: VecDeque<Bytes>,
+    remaining: usize,
 }
 
 impl SendBufs {
     fn new() -> Self {
         Self {
             bufs: VecDeque::new(),
+            remaining: 0,
         }
     }
 
@@ -167,13 +167,14 @@ impl SendBufs {
 
     fn push(&mut self, buf: Bytes) {
         debug_assert!(buf.has_remaining());
+        self.remaining += buf.len();
         self.bufs.push_back(buf);
     }
 }
 
 impl Buf for SendBufs {
     fn remaining(&self) -> usize {
-        self.bufs.iter().map(Buf::remaining).sum()
+        self.remaining
     }
 
     fn chunk(&self) -> &[u8] {
@@ -181,6 +182,8 @@ impl Buf for SendBufs {
     }
 
     fn advance(&mut self, mut cnt: usize) {
+        assert!(cnt <= self.remaining);
+        self.remaining -= cnt;
         while cnt > 0 {
             let Some(front) = self.bufs.front_mut() else {
                 return;
@@ -214,11 +217,15 @@ impl Buf for SendBufs {
     fn copy_to_bytes(&mut self, len: usize) -> Bytes {
         match self.bufs.front_mut() {
             Some(front) if front.remaining() == len => {
+                self.remaining -= len;
                 let bytes = front.copy_to_bytes(len);
                 self.bufs.pop_front();
                 bytes
             }
-            Some(front) if front.remaining() > len => front.copy_to_bytes(len),
+            Some(front) if front.remaining() > len => {
+                self.remaining -= len;
+                front.copy_to_bytes(len)
+            }
             _ => {
                 assert!(len <= self.remaining(), "len greater than remaining");
                 let mut bytes = BytesMut::with_capacity(len);
@@ -314,19 +321,28 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         let mut this = self.project();
-        let mut remaining = this.sending_bufs.remaining();
-        while remaining != 0 {
-            let n = ready!(poll_write_buf(this.writer.as_mut(), cx, this.sending_bufs))?;
+        while this.sending_bufs.has_remaining() {
+            // A lone frame does not need the 64-entry vectored write setup.
+            let n = if this.sending_bufs.len() == 1 {
+                let n = ready!(
+                    this.writer
+                        .as_mut()
+                        .poll_write(cx, this.sending_bufs.chunk())
+                )?;
+                this.sending_bufs.advance(n);
+                n
+            } else {
+                ready!(poll_write_buf(this.writer.as_mut(), cx, this.sending_bufs))?
+            };
             if n == 0 {
                 return Poll::Ready(Err(TunnelError::IOError(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "failed to write frame to transport",
                 ))));
             }
-            remaining -= n;
         }
 
-        tracing::trace!(?remaining, "flushed");
+        tracing::trace!("flushed");
         ready!(this.writer.poll_flush(cx))?;
         Poll::Ready(Ok(()))
     }
@@ -344,6 +360,38 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reader_handles_exact_maximum_across_read_blocks() {
+        use futures::StreamExt;
+        let body = READ_BLOCK * 2;
+        let mut frames = BytesMut::new();
+        frames.put_u32_le(body as u32);
+        frames.resize(body + TCP_TUNNEL_HEADER_SIZE, 7);
+        frames.put_u32_le(PEER_MANAGER_HEADER_SIZE as u32);
+        frames.resize(frames.len() + PEER_MANAGER_HEADER_SIZE, 9);
+        let mut reader = FramedReader::new(std::io::Cursor::new(frames), body);
+        let large = reader.next().await.unwrap().unwrap();
+        assert_eq!(large.tunnel_payload(), vec![7; body]);
+        let next = reader.next().await.unwrap().unwrap();
+        assert_eq!(next.tunnel_payload(), [9; PEER_MANAGER_HEADER_SIZE]);
+        assert!(reader.next().await.is_none());
+    }
+
+    #[test]
+    fn send_bufs_tracks_partial_and_cross_frame_writes() {
+        let mut bufs = SendBufs::new();
+        for bytes in [b"abcd", b"efgh", b"ijkl"] {
+            bufs.push(Bytes::from_static(bytes));
+        }
+        bufs.advance(1);
+        assert_eq!(bufs.remaining(), 11);
+        assert_eq!(bufs.copy_to_bytes(2), b"bc"[..]);
+        assert_eq!(bufs.copy_to_bytes(5), b"defgh"[..]);
+        assert_eq!(bufs.remaining(), 4);
+        assert_eq!(bufs.copy_to_bytes(4), b"ijkl"[..]);
+        assert!(!bufs.has_remaining());
+    }
 
     #[test]
     fn framed_reader_rejects_short_peer_manager_body() {

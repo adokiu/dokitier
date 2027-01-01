@@ -536,6 +536,10 @@ pub fn tcp_tunnel_from_accepted(
     stream: TcpStream,
     local_url: Url,
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
+    // Match RuntimeTcpSocket for short packets interleaved with bulk data.
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::warn!(?error, "set_nodelay failed for shared TCP tunnel");
+    }
     let local = stream.local_addr()?;
     let peer = stream.peer_addr()?;
     let scheme = local_url.scheme().to_owned();

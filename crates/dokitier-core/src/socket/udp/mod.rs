@@ -27,7 +27,7 @@ pub use session::{
     UdpSessionSocket,
 };
 pub(crate) use session::{
-    UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram, UdpSessionOutbound,
+    UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram, UdpSessionTx,
     UdpSessionTunnelParts,
 };
 pub use virtual_socket::{

@@ -50,6 +50,11 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize>;
 
+    /// Optional non-blocking send. WouldBlock hands the packet to the ordered writer.
+    fn try_send_datagram(&self, _data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 
     async fn send_to_with_meta(

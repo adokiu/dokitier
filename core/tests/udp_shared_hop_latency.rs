@@ -39,19 +39,23 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use dokitier_core::packet::{PacketType, UdpPacketType, ZCPacket, ZCPacketType};
+use dokitier_core::packet::{
+    PacketType, UDP_TUNNEL_HEADER_SIZE, UDPTunnelHeader, UdpPacketType, ZCPacket,
+};
 use dokitier_core::socket::udp::{
-    UdpSessionLayer, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
+    MAX_UDP_SESSION_DATAGRAM_SIZE, UdpSessionLayer, UdpSocketDatagram, UdpSocketRecvMeta,
+    UdpSocketSendMeta, VirtualUdpSocket,
 };
 use dokitier_core::tunnel::Tunnel;
 use dokitier_core::tunnel::udp::UdpTunnelUpgrader;
 use futures::{SinkExt, StreamExt};
 use tokio::net::UdpSocket;
 use url::Url;
+use zerocopy::FromBytes as _;
 
 const NETWORK: &str = "udp-probe";
 
@@ -85,7 +89,7 @@ impl VirtualUdpSocket for TokioUdpSocket {
 struct SharedUdpSocket {
     local_addr: SocketAddr,
     sender: Arc<UdpSocket>,
-    inbound: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    inbound: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<UdpSocketDatagram>>,
 }
 
 #[async_trait::async_trait]
@@ -99,13 +103,17 @@ impl VirtualUdpSocket for SharedUdpSocket {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut inbound = self.inbound.lock().await;
-        let (data, addr) = inbound.recv().await.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "shared udp channel closed")
+        let packet = self.recv_session_datagram().await?;
+        let len = packet.payload.len().min(buf.len());
+        buf[..len].copy_from_slice(&packet.payload[..len]);
+        Ok((len, packet.remote_addr))
+    }
+
+    async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
+        let packet = self.inbound.lock().await.recv().await.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shared udp closed")
         })?;
-        let len = data.len().min(buf.len());
-        buf[..len].copy_from_slice(&data[..len]);
-        Ok((len, addr))
+        Ok(packet)
     }
 
     async fn send_to_with_meta(
@@ -129,12 +137,6 @@ impl VirtualUdpSocket for SharedUdpSocket {
 // ---------------------------------------------------------------------------
 // Shared-path dispatcher (replica of the production one)
 // ---------------------------------------------------------------------------
-
-fn udp_msg_type(datagram: &[u8]) -> Option<(u8, Vec<u8>)> {
-    let packet = ZCPacket::new_from_buf(BytesMut::from(datagram), ZCPacketType::UDP);
-    let msg_type = packet.udp_tunnel_header()?.msg_type;
-    Some((msg_type, packet.udp_payload().to_vec()))
-}
 
 /// Binds one public socket, starts the announce-aware dispatcher and the
 /// channel-fed session layer, and returns the public address.
@@ -178,20 +180,19 @@ async fn spawn_shared_udp_echo() -> SocketAddr {
         let socket = socket.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
-            let announces: Arc<Mutex<HashMap<SocketAddr, String>>> =
-                Arc::new(Mutex::new(HashMap::new()));
+            let mut announces = HashMap::new();
             loop {
                 let Ok((len, client)) = socket.recv_from(&mut buf).await else {
                     continue;
                 };
                 let datagram = &buf[..len];
-                let Some((msg_type, payload)) = udp_msg_type(datagram) else {
+                let Some(header) = UDPTunnelHeader::ref_from_prefix(datagram) else {
                     continue;
                 };
-                if msg_type == UdpPacketType::NetworkAnnounce as u8 {
-                    if let Ok(network) = std::str::from_utf8(&payload) {
+                if header.msg_type == UdpPacketType::NetworkAnnounce as u8 {
+                    if let Ok(network) = std::str::from_utf8(&datagram[UDP_TUNNEL_HEADER_SIZE..]) {
                         if !network.is_empty() {
-                            announces.lock().unwrap().insert(client, network.to_string());
+                            announces.insert(client, network.to_string());
                         }
                     }
                     continue;
@@ -199,9 +200,17 @@ async fn spawn_shared_udp_echo() -> SocketAddr {
                 let known = announces.contains_key(&client);
                 if !known {
                     // Single-network unambiguity fallback (production listener).
-                    announces.lock().unwrap().insert(client, NETWORK.to_string());
+                    announces.insert(client, NETWORK.to_string());
                 }
-                let _ = tx.try_send((datagram.to_vec(), client));
+                if len <= MAX_UDP_SESSION_DATAGRAM_SIZE
+                    && let Ok(permit) = tx.try_reserve()
+                {
+                    permit.send(UdpSocketDatagram {
+                        payload: BytesMut::from(datagram),
+                        remote_addr: client,
+                        meta: UdpSocketRecvMeta::default(),
+                    });
+                }
             }
         });
     }
@@ -212,7 +221,7 @@ async fn spawn_shared_udp_echo() -> SocketAddr {
 /// Baseline: one `UdpSessionLayer` directly on its own socket, like an upstream
 /// EasyTier UDP listener.
 async fn spawn_baseline_udp_echo() -> SocketAddr {
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind base"));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind base");
     let addr = socket.local_addr().expect("base addr");
     let layer = Arc::new(UdpSessionLayer::new(Arc::new(TokioUdpSocket { socket })));
     tokio::spawn(async move {
@@ -485,7 +494,7 @@ async fn latency_udp_shared_vs_direct_baseline() {
         shared_p50.saturating_sub(base_p50),
         shared_p99.saturating_sub(base_p99),
     );
-    if shared_p50 > baseline_p50 + 500 {
+    if shared_p50 > base_p50 + 500 {
         eprintln!("warning: shared hop cost looks unexpectedly high; rerun or check load");
     }
 }
@@ -493,8 +502,9 @@ async fn latency_udp_shared_vs_direct_baseline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "wall-clock benchmark; run with `-- --ignored --nocapture`"]
 async fn throughput_udp_shared_vs_direct_baseline() {
-    const PACKETS: usize = 2048;
-    const PAYLOAD: usize = 8 * 1024;
+    // Include room for the peer and UDP headers below the session MTU.
+    const PACKETS: usize = 12_000;
+    const PAYLOAD: usize = 1300;
     const WINDOW: usize = 16;
 
     let raw = spawn_raw_udp_echo().await;
@@ -508,7 +518,7 @@ async fn throughput_udp_shared_vs_direct_baseline() {
     let shared_tunnel = connect_udp_tunnel(shared, Some(NETWORK)).await;
     let shared_mib = measure_tunnel_throughput(shared_tunnel, PACKETS, PAYLOAD, WINDOW).await;
 
-    eprintln!("--- UDP streaming throughput ({PACKETS} x {} KiB, window {WINDOW}) ---", PAYLOAD / 1024);
+    eprintln!("--- UDP streaming throughput ({PACKETS} x {PAYLOAD} B, window {WINDOW}) ---");
     eprintln!("raw udp echo       : {raw_mib:.1} MiB/s");
     eprintln!("direct layer+tunnel: {baseline_mib:.1} MiB/s");
     eprintln!("shared single-hop  : {shared_mib:.1} MiB/s");

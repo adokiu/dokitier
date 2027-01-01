@@ -13,17 +13,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use zerocopy::FromBytes as _;
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use dokitier_core::socket::udp::{
-    UdpSessionLayer, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
+    MAX_UDP_SESSION_DATAGRAM_SIZE, UdpSessionLayer, UdpSocketDatagram, UdpSocketRecvMeta,
+    UdpSocketSendMeta, VirtualUdpSocket,
 };
 use dokitier_core::tunnel::udp::UdpTunnelUpgrader;
 use dokitier_proto::proto::common::TunnelInfo;
 use dokitier_core::packet::{
-    PacketType, ZCPacket, ZCPacketType, PEER_MANAGER_HEADER_SIZE, UDP_TUNNEL_HEADER_SIZE,
+    PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE, UDPTunnelHeader, ZCPacket,
+    ZCPacketType,
 };
 use dokitier_proto::peer_rpc::HandshakeRequest;
 
@@ -40,9 +43,9 @@ struct SharedState {
     udp_sessions: Mutex<HashMap<UdpSessionKey, Arc<UdpSession>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     session_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    shared_udp: Mutex<HashMap<String, tokio::sync::mpsc::Sender<(Vec<u8>, std::net::SocketAddr)>>>,
-    announce: Mutex<HashMap<std::net::SocketAddr, (String, Instant)>>,
-    udp_networks: Mutex<std::collections::HashSet<String>>,
+    shared_udp: Mutex<HashMap<String, tokio::sync::mpsc::Sender<UdpSocketDatagram>>>,
+    announce: Mutex<HashMap<std::net::SocketAddr, (Arc<str>, Instant)>>,
+    udp_networks: Mutex<std::collections::HashSet<Arc<str>>>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -484,7 +487,11 @@ pub fn rewrite_listeners(toml_text: &str, network: &str) -> String {
         }
     }
     if has_udp {
-        state().udp_networks.lock().unwrap().insert(network.to_string());
+        state()
+            .udp_networks
+            .lock()
+            .unwrap()
+            .insert(Arc::from(network));
         let port = udp_port_for(network);
         if port != 0 {
             listeners.push(toml::Value::String(format!("udp://127.0.0.1:{port}")));
@@ -637,11 +644,20 @@ async fn accept_loop(listener: TcpListener) {
                     return;
                 }
             };
+            let _ = client.set_nodelay(true);
+            let _ = upstream.set_nodelay(true);
             if upstream.write_all(&frame).await.is_err() {
                 return;
             }
             TCP_RELAY.fetch_add(1, Ordering::Relaxed);
-            if let Err(err) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+            if let Err(err) = tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut upstream,
+                32 * 1024,
+                32 * 1024,
+            )
+            .await
+            {
                 tracing::debug!(%peer, %network, ?err, "shared listener relay ended");
             }
         });
@@ -658,13 +674,19 @@ static SHARED_UDP_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 struct SharedUdpSocket {
     local_addr: std::net::SocketAddr,
     sender: Arc<UdpSocket>,
-    inbound: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Vec<u8>, std::net::SocketAddr)>>,
+    inbound: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<UdpSocketDatagram>>,
 }
 
 #[async_trait::async_trait]
 impl VirtualUdpSocket for SharedUdpSocket {
     fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         Ok(self.local_addr)
+    }
+
+    fn try_send_datagram(&self, data: &[u8], addr: std::net::SocketAddr) -> std::io::Result<usize> {
+        let sent = self.sender.try_send_to(data, addr)?;
+        SHARED_UDP_TX.fetch_add(1, Ordering::Relaxed);
+        Ok(sent)
     }
 
     async fn send_to(&self, data: &[u8], addr: std::net::SocketAddr) -> std::io::Result<usize> {
@@ -676,15 +698,18 @@ impl VirtualUdpSocket for SharedUdpSocket {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
-        let mut inbound = self.inbound.lock().await;
-        let (data, addr) = inbound
-            .recv()
-            .await
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shared udp closed"))?;
-        let len = data.len().min(buf.len());
-        buf[..len].copy_from_slice(&data[..len]);
+        let packet = self.recv_session_datagram().await?;
+        let len = packet.payload.len().min(buf.len());
+        buf[..len].copy_from_slice(&packet.payload[..len]);
+        Ok((len, packet.remote_addr))
+    }
+
+    async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
+        let packet = self.inbound.lock().await.recv().await.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shared udp closed")
+        })?;
         SHARED_UDP_RX.fetch_add(1, Ordering::Relaxed);
-        Ok((len, addr))
+        Ok(packet)
     }
 
     async fn send_to_with_meta(
@@ -706,13 +731,13 @@ impl VirtualUdpSocket for SharedUdpSocket {
 }
 
 async fn ensure_shared_udp_network(socket: &Arc<UdpSocket>, network: &str) {
-    let network = network.to_string();
     {
         let channels = state().shared_udp.lock().unwrap();
-        if channels.contains_key(&network) {
+        if channels.contains_key(network) {
             return;
         }
     }
+    let network = network.to_string();
     tracing::info!(%network, "shared udp ensure layer");
     // The layer is instance-agnostic (it only demuxes UDP mux sessions), but
     // the admission target must NOT be cached here: instances restart on every
@@ -797,22 +822,6 @@ async fn ensure_shared_udp_network(socket: &Arc<UdpSocket>, network: &str) {
     }));
 }
 
-fn udp_header(buf: &[u8]) -> Option<(u32, u8)> {
-    let packet = ZCPacket::new_from_buf(BytesMut::from(buf), ZCPacketType::UDP);
-    let header = packet.udp_tunnel_header()?;
-    Some((header.conn_id.get(), header.msg_type))
-}
-
-fn udp_payload(buf: &[u8]) -> Option<(u32, u8, Vec<u8>)> {
-    let packet = ZCPacket::new_from_buf(BytesMut::from(buf), ZCPacketType::UDP);
-    let (conn_id, msg_type) = {
-        let header = packet.udp_tunnel_header()?;
-        (header.conn_id.get(), header.msg_type)
-    };
-    let payload = packet.udp_payload_bytes().to_vec();
-    Some((conn_id, msg_type, payload))
-}
-
 fn build_udp_packet(conn_id: u32, msg_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut buf = BytesMut::new();
     buf.resize(UDP_TUNNEL_HEADER_SIZE + payload.len(), 0);
@@ -833,12 +842,8 @@ fn handshake_network(payload: &[u8]) -> Option<String> {
     HandshakeRequest::decode(packet.payload()).ok().map(|req| req.network_name)
 }
 
-/// UDP has no network name in its first datagram (Syn only carries conn_id and
-/// random magic), so a shared port works by trying every network instance:
-/// the Syn is sent to all internal ports, the instance that accepts replies
-/// first owns the client, the remaining candidates are dropped.
+/// Route by announced network, with a fallback for a single configured network.
 async fn udp_accept_loop(socket: Arc<UdpSocket>) {
-    let local_port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
     let mut buf = vec![0u8; 65535];
     loop {
         let (len, client) = match socket.recv_from(&mut buf).await {
@@ -853,20 +858,29 @@ async fn udp_accept_loop(socket: Arc<UdpSocket>) {
             tracing::debug!(%client, len, datagram = diag, "shared udp datagram");
         }
         let datagram = &buf[..len];
-        let Some((conn_id, msg_type, payload)) = udp_payload(datagram) else { continue };
-        if msg_type == dokitier_core::packet::UdpPacketType::NetworkAnnounce as u8 {
-            if let Ok(network) = std::str::from_utf8(&payload) {
+        let Some(header) = UDPTunnelHeader::ref_from_prefix(datagram) else {
+            continue;
+        };
+        if header.msg_type == dokitier_core::packet::UdpPacketType::NetworkAnnounce as u8 {
+            if let Ok(network) = std::str::from_utf8(&datagram[UDP_TUNNEL_HEADER_SIZE..]) {
                 if !network.is_empty() {
                     tracing::info!(%client, %network, "shared udp announce");
                     ensure_shared_udp_network(&socket, network).await;
-                    state().announce.lock().unwrap().insert(client, (network.to_string(), Instant::now()));
+                    state()
+                        .announce
+                        .lock()
+                        .unwrap()
+                        .insert(client, (Arc::from(network), Instant::now()));
                 }
             }
             continue;
         }
 
-        let announce = state().announce.lock().unwrap().get(&client).cloned();
-        let announced = announce.map(|(network, at)| (network, at));
+        if len > MAX_UDP_SESSION_DATAGRAM_SIZE {
+            SHARED_UDP_DROPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let announced = state().announce.lock().unwrap().get(&client).cloned();
         let network = match announced {
             Some((network, at)) => {
                 if at.elapsed() >= Duration::from_secs(180) {
@@ -882,17 +896,26 @@ async fn udp_accept_loop(socket: Arc<UdpSocket>) {
                 }
                 // Single-network compatibility: if this core exposes exactly
                 // one UDP-shared network, it is unambiguous who owns the flow.
-                let networks: Vec<String> = state().udp_networks.lock().unwrap().iter().cloned().collect();
-                if networks.len() != 1 { continue; }
-                let network = networks[0].clone();
+                let network = {
+                    let networks = state().udp_networks.lock().unwrap();
+                    if networks.len() != 1 {
+                        continue;
+                    }
+                    networks.iter().next().unwrap().clone()
+                };
                 ensure_shared_udp_network(&socket, &network).await;
                 network
             }
         };
         let channels = state().shared_udp.lock().unwrap();
-        if let Some(tx) = channels.get(&network) {
-            match tx.try_send((datagram.to_vec(), client)) {
-                Ok(()) => {
+        if let Some(tx) = channels.get(network.as_ref()) {
+            match tx.try_reserve() {
+                Ok(permit) => {
+                    permit.send(UdpSocketDatagram {
+                        payload: BytesMut::from(datagram),
+                        remote_addr: client,
+                        meta: UdpSocketRecvMeta::default(),
+                    });
                     SHARED_UDP_ROUTED.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {

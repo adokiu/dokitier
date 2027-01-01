@@ -69,7 +69,6 @@ use super::{
     peer_center::instance::PeerCenterPeerManagerTrait,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
     public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Runtime},
-    recv_packet_envelope_from_chan,
     relay_peer_map::RelayPeerMap,
     route::{
         ArcRoute, DisabledRoute, ForeignNetworkRouteInfoMap, NextHopPolicy, Route, RouteInterface,
@@ -3209,30 +3208,40 @@ impl PeerPacketRouter {
 
     pub async fn run(mut self) {
         tracing::trace!("start_peer_recv");
-        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut self.packet_recv).await {
-            let (ret, ingress) = envelope.into_parts();
-            let disable_relay_data = self.context.disable_relay_data();
-            let destination_is_attached = ret
-                .peer_manager_header()
-                .is_some_and(|header| self.peers.has_direct_attached_peer(header.to_peer_id.get()));
-            let drop_foreign_relay_data = disable_relay_data
-                && is_relay_data_zc_packet(&ret)
-                && !ingress.is_attached()
-                && !destination_is_attached;
-            let Err(ret) = try_handle_foreign_network_packet(
-                ret,
-                self.my_peer_id,
-                &self.peers,
-                &self.foreign_network_manager,
-                self.stats_mgr.as_ref(),
-                drop_foreign_relay_data,
-            )
-            .await
-            else {
-                continue;
-            };
-
-            self.handle_packet(ret, disable_relay_data, ingress).await;
+        // Drain only packets already queued. One worker retains ordering for
+        // each peer pair. recv_many participates in Tokio's cooperative budget.
+        const ROUTER_BATCH: usize = 32;
+        let mut batch = Vec::with_capacity(ROUTER_BATCH);
+        while self.packet_recv.0.recv_many(&mut batch, ROUTER_BATCH).await != 0 {
+            for envelope in batch.drain(..) {
+                let (ret, ingress) = envelope.into_parts();
+                let Some(header) = ret.peer_manager_header() else {
+                    continue;
+                };
+                let disable_relay_data = self.context.disable_relay_data();
+                let ret = if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
+                    let drop_data = disable_relay_data
+                        && !ingress.is_attached()
+                        && is_relay_data_zc_packet(&ret)
+                        && !self.peers.has_direct_attached_peer(header.to_peer_id.get());
+                    let Err(packet) = try_handle_foreign_network_packet(
+                        ret,
+                        self.my_peer_id,
+                        &self.peers,
+                        &self.foreign_network_manager,
+                        self.stats_mgr.as_ref(),
+                        drop_data,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    packet
+                } else {
+                    ret
+                };
+                self.handle_packet(ret, disable_relay_data, ingress).await;
+            }
         }
         panic!("done_peer_recv");
     }
@@ -3283,9 +3292,12 @@ impl PeerPacketRouter {
         ingress: PeerPacketIngress,
     ) {
         let buf_len = ret.buf_len();
-        let destination_is_attached = ret
-            .peer_manager_header()
-            .is_some_and(|header| self.peers.has_direct_attached_peer(header.to_peer_id.get()));
+        let destination_is_attached = disable_relay_data
+            && !ingress.is_attached()
+            && ret.peer_manager_header().is_some_and(|header| {
+                let dst = header.to_peer_id.get();
+                dst != self.my_peer_id && self.peers.has_direct_attached_peer(dst)
+            });
         let drop_relay_data = should_drop_relay_data(
             disable_relay_data,
             &ret,
@@ -3819,6 +3831,8 @@ pub(crate) async fn send_msg_internal(
 ) -> Result<(), Error> {
     let header = msg.peer_manager_header().unwrap();
     let packet_type = header.packet_type;
+    let forwarded_data =
+        packet_type == PacketType::Data as u8 && !peers.is_self(header.from_peer_id.get());
     let msg_len = msg.buf_len() as u64;
     let policy = forwarding_policy(packet_policy, packet_type, header.is_latency_first());
     let direct = peers.get_peer_by_id(dst_peer_id);
@@ -3862,16 +3876,27 @@ pub(crate) async fn send_msg_internal(
     } else if !via_relay && foreign_network_client.has_next_hop(dst_peer_id) {
         foreign_network_client.send_msg(msg, dst_peer_id).await
     } else if let Some((gateway, gateway_policy)) = gateway {
+        let local_hop = peers.has_peer(gateway);
         if gateway != dst_peer_id
-            && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
+            && (local_hop || foreign_network_client.has_next_hop(gateway))
         {
-            // Forwarded data must not park the shard worker on a congested
-            // relay hop; control/RPC keeps the buffered send (it has its own
-            // timeout and expects delivery).
-            if packet_type == PacketType::Data as u8 {
-                relay_peer_map
-                    .try_send_msg(msg, dst_peer_id, gateway_policy)
-                    .await
+            if forwarded_data {
+                // The origin already applied end-to-end encryption. Keep the
+                // loop-checked hop even if routing changes mid-send, and never
+                // park this worker on a full secure or plain peer queue.
+                crate::peers::link_policy::add_link_dst_bytes(gateway, dst_peer_id, msg_len);
+                if local_hop {
+                    let result = peers.try_send_msg_directly(msg, gateway);
+                    if matches!(
+                        result,
+                        Err(Error::Tunnel(crate::tunnel::TunnelError::BufferFull))
+                    ) {
+                        crate::peers::link_policy::record_tx_congestion(gateway);
+                    }
+                    result
+                } else {
+                    foreign_network_client.send_msg(msg, gateway).await
+                }
             } else {
                 relay_peer_map
                     .send_msg(msg, dst_peer_id, gateway_policy)

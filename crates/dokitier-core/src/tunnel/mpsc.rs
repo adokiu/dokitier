@@ -50,6 +50,9 @@ pub struct MpscTunnel<T> {
 /// plain bounded channel of `ZCPacket` (packet headers are zero-copy), so a
 /// deeper queue costs only pointers.
 const SEND_QUEUE_DEPTH: usize = 2048;
+// Match the framed writer's vectored write limit. A busy producer must not
+// keep one timeout window open indefinitely while the sink is making progress.
+const WRITE_BATCH: usize = 64;
 
 impl<T: Tunnel> MpscTunnel<T> {
     /// Queue depth for a connection. 2048 covers a ~100 Mbit/s link at a 200 ms
@@ -68,8 +71,8 @@ impl<T: Tunnel> MpscTunnel<T> {
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
-            loop {
-                if let Err(e) = Self::forward_one_round(&mut rx, &mut sink, send_timeout).await {
+            while let Some(first) = rx.recv().await {
+                if let Err(e) = Self::forward_batch(first, &mut rx, &mut sink, send_timeout).await {
                     tracing::error!(?e, "forward error");
                     break;
                 }
@@ -87,56 +90,32 @@ impl<T: Tunnel> MpscTunnel<T> {
         }
     }
 
-    async fn forward_one_round(
+    async fn forward_batch(
+        first: ZCPacket,
         rx: &mut Receiver<ZCPacket>,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
-        send_timeout_ms: Option<Duration>,
+        send_timeout: Option<Duration>,
     ) -> Result<(), TunnelError> {
-        let item = rx.recv().await.ok_or(TunnelError::Shutdown)?;
-        if let Some(timeout_ms) = send_timeout_ms {
-            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms).await
-        } else {
-            Self::forward_one_round_no_timeout(rx, sink, item).await
-        }
-    }
-
-    async fn forward_one_round_no_timeout(
-        rx: &mut Receiver<ZCPacket>,
-        sink: &mut Pin<Box<dyn ZCPacketSink>>,
-        initial_item: ZCPacket,
-    ) -> Result<(), TunnelError> {
-        sink.feed(initial_item).await?;
-
-        while let Ok(item) = rx.try_recv() {
-            if let Err(e) = sink.feed(item).await {
-                tracing::error!(?e, "feed error");
-                return Err(e);
+        let send = async {
+            // Never wait for a batch to fill, even on an idle connection.
+            sink.feed(first).await?;
+            for _ in 0..rx.len().min(WRITE_BATCH - 1) {
+                let Ok(item) = rx.try_recv() else { break };
+                sink.feed(item).await?;
             }
-        }
-
-        sink.flush().await
-    }
-
-    async fn forward_one_round_with_timeout(
-        rx: &mut Receiver<ZCPacket>,
-        sink: &mut Pin<Box<dyn ZCPacketSink>>,
-        initial_item: ZCPacket,
-        timeout_ms: Duration,
-    ) -> Result<(), TunnelError> {
-        match timeout(timeout_ms, async move {
-            Self::forward_one_round_no_timeout(rx, sink, initial_item).await
-        })
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => {
-                tracing::error!(?e, "forward error");
-                Err(e)
+            sink.flush().await
+        };
+        match send_timeout {
+            Some(limit) => {
+                // Most batches complete on the first poll. Arm a timer only
+                // when the transport actually has to wait for capacity.
+                let mut send = std::pin::pin!(send);
+                match futures::poll!(&mut send) {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => timeout(limit, send).await?,
+                }
             }
-            Err(e) => {
-                tracing::error!(?e, "forward timeout");
-                Err(e.into())
-            }
+            None => send.await,
         }
     }
 
@@ -167,6 +146,36 @@ impl<T> Drop for MpscTunnel<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn busy_writer_preserves_order_across_batches_and_drains_the_tail() {
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+        use futures::StreamExt;
+        let (a, b) = create_ring_tunnel_pair();
+        let writer = MpscTunnel::new(a, Some(Duration::from_secs(2)));
+        let sender = writer.get_sink();
+        let (mut reader, _sink) = b.split();
+        const COUNT: u32 = WRITE_BATCH as u32 * 80 + 3;
+        let produce = async {
+            for n in 0..COUNT {
+                sender
+                    .send(ZCPacket::new_with_payload(&n.to_le_bytes()))
+                    .await
+                    .unwrap();
+            }
+        };
+        let consume = async {
+            for n in 0..COUNT {
+                let packet = reader.next().await.unwrap().unwrap();
+                assert_eq!(packet.payload(), &n.to_le_bytes());
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(produce, consume)
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn sender_falls_back_to_waiting_when_channel_is_full() {

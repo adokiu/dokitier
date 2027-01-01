@@ -484,8 +484,16 @@ fn link_last_sample() -> &'static RwLock<HashMap<(PeerId, PeerId), (u64, i64)>> 
 /// Data path: count forwarded bytes on the link towards `link_peer` that are
 /// addressed to `dst_peer`. Cheap: one sharded-map entry plus one atomic add.
 pub fn add_link_dst_bytes(link_peer: PeerId, dst_peer: PeerId, bytes: u64) {
-    link_dst_bytes()
-        .entry((link_peer, dst_peer))
+    // The common path increments an existing atomic. Avoid taking a shard
+    // write lock for every packet forwarded through the same link.
+    let counters = link_dst_bytes();
+    let key = (link_peer, dst_peer);
+    if let Some(counter) = counters.get(&key) {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        return;
+    }
+    counters
+        .entry(key)
         .or_insert_with(|| AtomicU64::new(0))
         .fetch_add(bytes, Ordering::Relaxed);
 }

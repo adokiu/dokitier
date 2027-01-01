@@ -41,17 +41,8 @@
 //!
 //! The benchmarks are ignored by default because wall-clock assertions are
 //! flaky on shared CI machines; run them manually and read the report.
-//!
-//! # Why this file includes the source module
-//!
-//! The task that introduced the handoff module was only allowed to add files,
-//! so `core/src/lib.rs` does not declare `pub mod shared_listener_handoff;`
-//! yet. Including the source with `#[path]` compiles exactly the same code in
-//! this test crate and keeps the compile check `cargo check`/`cargo test`
-//! meaningful until the Lead wires the one-line module declaration.
 
-#[path = "../src/shared_listener_handoff.rs"]
-mod handoff;
+use dokitier::shared_listener_handoff as handoff;
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -172,10 +163,18 @@ async fn spawn_loopback_proxy(upstream: SocketAddr) -> SocketAddr {
                 let Ok(mut upstream) = TcpStream::connect(upstream).await else {
                     return;
                 };
+                client.set_nodelay(true).unwrap();
+                upstream.set_nodelay(true).unwrap();
                 if upstream.write_all(&frame).await.is_err() {
                     return;
                 }
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut client,
+                    &mut upstream,
+                    32 * 1024,
+                    32 * 1024,
+                )
+                .await;
             });
         }
     });
@@ -221,21 +220,21 @@ async fn measure_throughput(addr: SocketAddr, packets: usize, payload: usize) ->
 
     let sender = async move {
         for sequence in 0..packets {
-            if writer
+            writer
                 .send(data_packet(&vec![sequence as u8; payload]))
                 .await
-                .is_err()
-            {
-                break;
-            }
+                .expect("send data");
         }
     };
     let receiver = async move {
-        for _ in 0..packets {
-            match tokio::time::timeout(Duration::from_secs(10), reader.next()).await {
-                Ok(Some(Ok(_))) => {}
-                _ => break,
-            }
+        for sequence in 0..packets {
+            let packet = tokio::time::timeout(Duration::from_secs(10), reader.next())
+                .await
+                .expect("echo timeout")
+                .expect("early EOF")
+                .expect("tunnel error");
+            assert_eq!(packet.payload_len(), payload);
+            assert_eq!(packet.payload()[0], sequence as u8);
         }
     };
     tokio::join!(sender, receiver);
@@ -382,13 +381,6 @@ async fn latency_direct_handoff_vs_loopback_proxy() {
             proxied_p99.saturating_sub(direct_p99),
         );
     }
-    eprintln!(
-        "note: one extra loopback hop costs at least one connect() per client and \
-         two extra user copies + two task wakeups per relayed chunk; QUIC additionally \
-         pays a second full QUIC handshake and double crypto, so its win is larger."
-    );
-
-    // Soft sanity check only: on a loopback pair the relay must not be faster.
     if proxied_p50 < direct_p50 {
         eprintln!("warning: loopback relay measured faster than direct handoff; rerun");
     }

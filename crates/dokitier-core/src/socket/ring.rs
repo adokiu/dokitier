@@ -50,6 +50,17 @@ struct RingSocketParts<T> {
 }
 
 impl<T> RingSocket<T> {
+    /// Single-direction queue for adapters that have distinct RX and TX types.
+    pub(crate) fn channel(capacity: usize) -> (RingSocketSender<T>, RingSocketReceiver<T>) {
+        let id = Uuid::new_v4();
+        let (send, recv) =
+            AsyncHeapRb::new(capacity.max(RING_SOCKET_RESERVED_CAPACITY * 2)).split();
+        (
+            RingSocketSender { id, send },
+            RingSocketReceiver { id, recv },
+        )
+    }
+
     pub fn pair(capacity: usize) -> (Arc<Self>, Arc<Self>) {
         Self::pair_with_ids(Uuid::new_v4(), Uuid::new_v4(), capacity)
     }

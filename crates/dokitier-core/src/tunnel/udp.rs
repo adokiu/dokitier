@@ -12,10 +12,10 @@ use crate::{
     packet::{UDP_TUNNEL_HEADER_SIZE, UdpPacketType, ZCPacket, ZCPacketType},
     proto::common::TunnelInfo,
     socket::{
-        ring::{RingSocketError, RingSocketReceiver, RingSocketSendError, RingSocketSender},
+        ring::{RingSocketError, RingSocketReceiver, RingSocketSendError},
         udp::{
-            UdpSession, UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram, UdpSessionOutbound,
-            UdpSessionTunnelParts,
+            UdpSession, UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram,
+            UdpSessionTunnelParts, UdpSessionTx,
         },
     },
     tunnel::{SinkError, SinkItem, SplitTunnel, StreamItem, Tunnel, TunnelError},
@@ -92,7 +92,7 @@ impl Drop for UdpTunnelStream {
 
 struct UdpTunnelSink {
     codec: UdpSessionCodec,
-    session_send_tx: RingSocketSender<UdpSessionOutbound>,
+    session_send_tx: UdpSessionTx,
     closed: watch::Receiver<bool>,
     session_guard: Arc<UdpTunnelSessionGuard>,
 }
@@ -105,7 +105,7 @@ impl Sink<SinkItem> for UdpTunnelSink {
         if *this.closed.borrow() {
             return Poll::Ready(Err(TunnelError::Shutdown));
         }
-        Pin::new(&mut this.session_send_tx)
+        Pin::new(&mut this.session_send_tx.ring)
             .poll_ready(cx)
             .map_err(ring_socket_error_to_tunnel)
     }
@@ -116,25 +116,32 @@ impl Sink<SinkItem> for UdpTunnelSink {
             return Err(TunnelError::Shutdown);
         }
 
-        let packet = item.convert_type(ZCPacketType::UDP);
-        this.codec
-            .validate_payload(packet.udp_payload())
+        let datagram = this
+            .codec
+            .encode_tunnel_packet(item)
             .map_err(TunnelError::IOError)?;
-        let outbound = UdpSessionOutbound::TunnelPacket(packet);
+        let Some(outbound) = this
+            .session_send_tx
+            .send_or_queue(datagram)
+            .map_err(TunnelError::IOError)?
+        else {
+            return Ok(());
+        };
         this.session_send_tx
+            .ring
             .force_send(outbound)
             .map_err(ring_send_error_to_tunnel)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.get_mut().session_send_tx)
+        Pin::new(&mut self.get_mut().session_send_tx.ring)
             .poll_flush(cx)
             .map_err(ring_socket_error_to_tunnel)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        let result = Pin::new(&mut this.session_send_tx)
+        let result = Pin::new(&mut this.session_send_tx.ring)
             .poll_close(cx)
             .map_err(ring_socket_error_to_tunnel);
         if result.is_ready() {
@@ -153,7 +160,7 @@ impl Drop for UdpTunnelSink {
 struct UdpTunnelParts {
     codec: UdpSessionCodec,
     session_recv_rx: RingSocketReceiver<UdpSessionDatagram>,
-    session_send_tx: RingSocketSender<UdpSessionOutbound>,
+    session_send_tx: UdpSessionTx,
     closed: watch::Receiver<bool>,
     cleanup: UdpSessionCleanup,
     keep_alive: Option<Box<dyn Send + Sync>>,

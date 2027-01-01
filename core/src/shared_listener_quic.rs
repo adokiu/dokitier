@@ -435,6 +435,15 @@ async fn handle_connection(
     relay(client, upstream, client_send, client_recv, upstream_send, upstream_recv).await;
 }
 
+// Forward ordered QUIC chunks without copying through a scratch buffer.
+async fn relay_chunks(read: &mut RecvStream, write: &mut quinn::SendStream) -> anyhow::Result<()> {
+    let mut chunks = std::array::from_fn::<_, 32, _>(|_| bytes::Bytes::new());
+    while let Some(count) = read.read_chunks(&mut chunks).await? {
+        write.write_all_chunks(&mut chunks[..count]).await?;
+    }
+    Ok(())
+}
+
 /// Pumps bytes in both directions until the tunnel ends or either QUIC
 /// connection closes, then closes both connections.
 async fn relay(
@@ -449,18 +458,18 @@ async fn relay(
     let client_watch = client.clone();
     let upstream_watch = upstream.clone();
 
-    // `copy` returns on EOF (half close) or on stream/connection error. A
+    // Each direction returns on EOF (half close) or on stream/connection error. A
     // client half close is forwarded as a stream FIN via `finish()`, matching
     // normal TCP/QUIC tunnel teardown.
     let relay = async {
         tokio::join!(
             async {
-                let result = tokio::io::copy(&mut client_recv, &mut upstream_send).await;
+                let result = relay_chunks(&mut client_recv, &mut upstream_send).await;
                 let _ = upstream_send.finish();
                 result
             },
             async {
-                let result = tokio::io::copy(&mut upstream_recv, &mut client_send).await;
+                let result = relay_chunks(&mut upstream_recv, &mut client_send).await;
                 let _ = client_send.finish();
                 result
             },
@@ -488,4 +497,39 @@ async fn relay(
     drop(relay);
     client.close(0u32.into(), b"shared quic relay done");
     upstream.close(0u32.into(), b"shared quic relay done");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_preserves_chunk_order_and_half_close() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = public_endpoint((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let client = loopback_client_endpoint().unwrap();
+            let (outgoing, incoming) = tokio::join!(
+                connect_with_etq1(&client, server.local_addr().unwrap(), "localhost"),
+                async { server.accept().await.unwrap().await.unwrap() },
+            );
+            let outgoing = outgoing.unwrap();
+            let (mut tx, mut rx) = outgoing.open_bi().await.unwrap();
+            let data: Vec<u8> = (0..256 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+            let (_, _, echoed) = tokio::join!(
+                async {
+                    tx.write_all(&data).await.unwrap();
+                    tx.finish().unwrap();
+                },
+                async {
+                    let (mut writer, mut reader) = incoming.accept_bi().await.unwrap();
+                    relay_chunks(&mut reader, &mut writer).await.unwrap();
+                    writer.finish().unwrap();
+                },
+                rx.read_to_end(data.len()),
+            );
+            assert_eq!(echoed.unwrap(), data);
+        })
+        .await
+        .expect("QUIC chunk relay stalled");
+    }
 }

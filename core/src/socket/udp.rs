@@ -77,6 +77,10 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         self.context.clone()
     }
 
+    fn try_send_datagram(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        self.socket.try_send_to(data, addr)
+    }
+
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
         self.socket.send_to(data, addr).await
     }
@@ -398,7 +402,7 @@ mod tests {
         );
         listener.listen().await.unwrap();
 
-        let receiver = UdpSocket::bind("[::]:0").await.unwrap();
+        let receiver = UdpSocket::bind("[::1]:0").await.unwrap();
         let runtime = native_host_runtime();
         send_v6_hole_punch_control_packet(
             runtime.as_ref(),

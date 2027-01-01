@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -423,17 +423,48 @@ pub struct UdpSession {
     kind: UdpSessionKind,
     codec: UdpSessionCodec,
     incoming: TokioMutex<RingSocketReceiver<UdpSessionDatagram>>,
-    outgoing: TokioMutex<RingSocketSender<UdpSessionOutbound>>,
+    outgoing: TokioMutex<UdpSessionTx>,
     closed: watch::Receiver<bool>,
     pub(super) _cleanup: UdpSessionCleanup,
 }
 
-pub(crate) enum UdpSessionOutbound {
-    Datagram {
-        payload: BytesMut,
-        completion: oneshot::Sender<io::Result<usize>>,
-    },
-    TunnelPacket(ZCPacket),
+pub(crate) struct UdpSessionOutbound {
+    datagram: Bytes,
+    completion: Option<(oneshot::Sender<io::Result<usize>>, usize)>,
+    _pending: Arc<()>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UdpSessionTx {
+    pub(crate) ring: RingSocketSender<UdpSessionOutbound>,
+    socket: Weak<dyn VirtualUdpSocket>,
+    peer: SocketAddr,
+    pending: Arc<()>,
+}
+
+impl UdpSessionTx {
+    // Only the single producer can issue a direct write. Each queued packet
+    // holds a token until send_to completes, including while the ring is empty
+    // but the socket writer is awaiting readiness. Never overtake that packet.
+    pub(crate) fn send_or_queue(
+        &mut self,
+        datagram: Bytes,
+    ) -> io::Result<Option<UdpSessionOutbound>> {
+        if Arc::get_mut(&mut self.pending).is_some() {
+            let socket = self.socket.upgrade().ok_or_else(udp_session_closed_error)?;
+            match socket.try_send_datagram(&datagram, self.peer) {
+                Ok(n) if n == datagram.len() => return Ok(None),
+                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Some(UdpSessionOutbound {
+            datagram,
+            completion: None,
+            _pending: self.pending.clone(),
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,17 +505,17 @@ impl UdpSessionCodec {
         Ok(())
     }
 
-    fn encode(&self, payload: &[u8]) -> io::Result<BytesMut> {
-        self.validate_payload(payload)?;
+    fn encode(&self, payload: Bytes) -> io::Result<Bytes> {
+        self.validate_payload(&payload)?;
         match self {
             Self::EasyTierData { conn_id } => {
-                Ok(new_data_packet(*conn_id, payload)?.into_bytes().into())
+                Ok(new_data_packet(*conn_id, &payload)?.into_bytes())
             }
-            Self::Identity => Ok(BytesMut::from(payload)),
+            Self::Identity => Ok(payload),
         }
     }
 
-    fn encode_tunnel_packet(&self, packet: ZCPacket) -> io::Result<bytes::Bytes> {
+    pub(crate) fn encode_tunnel_packet(&self, packet: ZCPacket) -> io::Result<bytes::Bytes> {
         let mut packet = packet.convert_type(ZCPacketType::UDP);
         self.validate_datagram_size(packet.udp_payload().len())?;
         match self {
@@ -596,6 +627,81 @@ impl Drop for UdpSessionCleanup {
 }
 
 impl UdpSession {
+    /// Transfer the existing receive buffer to an owned datagram consumer.
+    pub async fn recv_owned(&self) -> io::Result<(BytesMut, UdpSessionRecvMeta)> {
+        let datagram = self.receive_datagram().await?;
+        let meta = UdpSessionRecvMeta {
+            dst_ip: datagram.dst_ip,
+        };
+        let bytes = match datagram.payload {
+            UdpSessionDatagramPayload::Bytes(bytes) => bytes,
+            UdpSessionDatagramPayload::EasyTierPacket(packet) => packet.udp_payload_bytes(),
+        };
+        Ok((bytes, meta))
+    }
+
+    async fn receive_datagram(&self) -> io::Result<UdpSessionDatagram> {
+        let mut closed = self.closed.clone();
+        if *closed.borrow() {
+            return Err(udp_session_closed_error());
+        }
+        let mut incoming = self.incoming.lock().await;
+        let payload = tokio::select! {
+            biased;
+            _ = closed.changed() => return Err(udp_session_closed_error()),
+            payload = incoming.next() => payload
+                .ok_or_else(udp_session_closed_error)?
+                .map_err(ring_socket_error_to_io)?,
+        };
+        Ok(payload)
+    }
+
+    /// Split a QUIC transmit into ordered datagrams sharing one allocation.
+    /// The ring still accounts capacity per datagram, including a short tail.
+    pub async fn send_segments_unreliable(
+        &self,
+        mut data: Bytes,
+        segment_size: usize,
+    ) -> io::Result<()> {
+        if segment_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zero UDP segment size",
+            ));
+        }
+        let segments = std::iter::from_fn(move || {
+            if data.is_empty() {
+                return None;
+            }
+            Some(data.split_to(segment_size.min(data.len())))
+        });
+        self.enqueue_datagrams(segments).await
+    }
+
+    async fn enqueue_datagrams(
+        &self,
+        datagrams: impl Iterator<Item = Bytes> + Send,
+    ) -> io::Result<()> {
+        let mut closed = self.closed.clone();
+        if *closed.borrow() {
+            return Err(udp_session_closed_error());
+        }
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err(udp_session_closed_error()),
+            result = async {
+                let mut outgoing = self.outgoing.lock().await;
+                for payload in datagrams {
+                    let datagram = self.codec.encode(payload)?;
+                    if let Some(packet) = outgoing.send_or_queue(datagram)? {
+                        outgoing.ring.feed(packet).await.map_err(ring_socket_error_to_io)?;
+                    }
+                }
+                outgoing.ring.flush().await.map_err(ring_socket_error_to_io)
+            } => result,
+        }
+    }
+
     pub fn local_socket_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -621,10 +727,10 @@ impl UdpSession {
         if *shutdown.borrow() {
             let _ = rings.close_tx.send(true);
         }
+        let weak_socket = Arc::downgrade(&socket);
         let send_task = tokio::spawn(forward_udp_session_to_socket(
             socket,
             peer_addr,
-            codec,
             rings.session_send_rx,
             close.clone(),
         ));
@@ -642,7 +748,12 @@ impl UdpSession {
             kind,
             codec,
             incoming: TokioMutex::new(rings.session_recv_rx),
-            outgoing: TokioMutex::new(rings.session_send_tx),
+            outgoing: TokioMutex::new(UdpSessionTx {
+                ring: rings.session_send_tx,
+                socket: weak_socket,
+                peer: peer_addr,
+                pending: Arc::new(()),
+            }),
             closed: rings.close_rx,
             _cleanup: UdpSessionCleanup {
                 session_close: Some(close),
@@ -695,7 +806,7 @@ pub(crate) struct UdpSessionTunnelParts {
     pub(crate) kind: UdpSessionKind,
     pub(crate) codec: UdpSessionCodec,
     pub(crate) session_recv_rx: RingSocketReceiver<UdpSessionDatagram>,
-    pub(crate) session_send_tx: RingSocketSender<UdpSessionOutbound>,
+    pub(crate) session_send_tx: UdpSessionTx,
     pub(crate) closed: watch::Receiver<bool>,
     pub(crate) cleanup: UdpSessionCleanup,
 }
@@ -720,17 +831,19 @@ impl UdpSessionSocket for UdpSession {
         if *closed.borrow() {
             return Err(udp_session_closed_error());
         }
+        let datagram = self.codec.encode(Bytes::copy_from_slice(data))?;
         let (completion, sent) = oneshot::channel();
-        let outbound = UdpSessionOutbound::Datagram {
-            payload: BytesMut::from(data),
-            completion,
-        };
         tokio::select! {
             biased;
             _ = closed.changed() => return Err(udp_session_closed_error()),
             ret = async {
                 let mut outgoing = self.outgoing.lock().await;
-                outgoing.send(outbound).await
+                let outbound = UdpSessionOutbound {
+                    datagram,
+                    completion: Some((completion, data.len())),
+                    _pending: outgoing.pending.clone(),
+                };
+                outgoing.ring.send(outbound).await
             } => ret.map_err(ring_socket_error_to_io)?,
         }
 
@@ -741,41 +854,14 @@ impl UdpSessionSocket for UdpSession {
         }
     }
 
-    async fn send_unreliable(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_batch_unreliable(std::slice::from_ref(&data.to_vec())).await
+    async fn send_unreliable(&self, data: &[u8]) -> io::Result<()> {
+        self.enqueue_datagrams(std::iter::once(Bytes::copy_from_slice(data)))
+            .await
     }
 
-    async fn send_batch_unreliable(&self, datagrams: &[Vec<u8>]) -> std::io::Result<()> {
-        if datagrams.is_empty() {
-            return Ok(());
-        }
-        let mut closed = self.closed.clone();
-        if *closed.borrow() {
-            return Err(udp_session_closed_error());
-        }
-        // The completion receivers are dropped on purpose: the socket owner
-        // task treats a failed completion send as "caller went away" and keeps
-        // going, so no error is lost. Taking the queue lock once for the whole
-        // GSO batch removes the per-datagram mutex hand-off from the hot path.
-        let mut outgoing = tokio::select! {
-            biased;
-            _ = closed.changed() => return Err(udp_session_closed_error()),
-            outgoing = self.outgoing.lock() => outgoing,
-        };
-        for data in datagrams {
-            self.codec.validate_payload(data)?;
-            let (completion, _sent) = oneshot::channel();
-            let outbound = UdpSessionOutbound::Datagram {
-                payload: BytesMut::from(data.as_slice()),
-                completion,
-            };
-            tokio::select! {
-                biased;
-                _ = closed.changed() => return Err(udp_session_closed_error()),
-                ret = outgoing.send(outbound) => ret.map_err(ring_socket_error_to_io)?,
-            }
-        }
-        Ok(())
+    async fn send_batch_unreliable(&self, datagrams: &[Vec<u8>]) -> io::Result<()> {
+        self.enqueue_datagrams(datagrams.iter().map(|d| Bytes::copy_from_slice(d)))
+            .await
     }
 
     async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -783,18 +869,7 @@ impl UdpSessionSocket for UdpSession {
     }
 
     async fn recv_with_meta(&self, buf: &mut [u8]) -> std::io::Result<(usize, UdpSessionRecvMeta)> {
-        let mut closed = self.closed.clone();
-        if *closed.borrow() {
-            return Err(udp_session_closed_error());
-        }
-        let mut incoming = self.incoming.lock().await;
-        let payload = tokio::select! {
-            biased;
-            _ = closed.changed() => return Err(udp_session_closed_error()),
-            payload = incoming.next() => payload
-                .ok_or_else(udp_session_closed_error)?
-                .map_err(ring_socket_error_to_io)?,
-        };
+        let payload = self.receive_datagram().await?;
         let len = payload.payload().len().min(buf.len());
         buf[..len].copy_from_slice(&payload.payload()[..len]);
         Ok((
@@ -816,14 +891,8 @@ pub(super) struct UdpSessionRingParts {
 }
 
 pub(super) fn create_udp_session_rings() -> UdpSessionRingParts {
-    let (session_recv_rx_socket, session_recv_tx_socket) =
-        RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY);
-    let (session_send_rx_socket, session_send_tx_socket) =
-        RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY);
-    let (session_recv_rx, _unused_session_recv_tx) = session_recv_rx_socket.split();
-    let (_unused_session_recv_peer_rx, session_recv_tx) = session_recv_tx_socket.split();
-    let (session_send_rx, _unused_session_send_peer_tx) = session_send_rx_socket.split();
-    let (_unused_session_send_rx, session_send_tx) = session_send_tx_socket.split();
+    let (session_recv_tx, session_recv_rx) = RingSocket::channel(UDP_SESSION_QUEUE_CAPACITY);
+    let (session_send_tx, session_send_rx) = RingSocket::channel(UDP_SESSION_QUEUE_CAPACITY);
     let (close_tx, close_rx) = watch::channel(false);
     UdpSessionRingParts {
         session_recv_rx,
@@ -904,7 +973,6 @@ pub(super) enum UdpSessionEnqueuePolicy {
 async fn forward_udp_session_to_socket<S>(
     socket: Arc<S>,
     peer_addr: SocketAddr,
-    codec: UdpSessionCodec,
     mut outgoing: RingSocketReceiver<UdpSessionOutbound>,
     close: UdpSessionClose,
 ) where
@@ -922,41 +990,10 @@ async fn forward_udp_session_to_socket<S>(
                 break;
             }
         };
-        let (datagram, completion) = match outbound {
-            UdpSessionOutbound::Datagram {
-                payload,
-                completion,
-            } => {
-                let payload_len = payload.len();
-                let datagram = match codec.encode(&payload) {
-                    Ok(datagram) => datagram.freeze(),
-                    Err(err) => {
-                        tracing::debug!(
-                            ?err,
-                            ?peer_addr,
-                            ?codec,
-                            "udp session datagram encode error"
-                        );
-                        let _ = completion.send(Err(err));
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, Some((completion, payload_len)))
-            }
-            UdpSessionOutbound::TunnelPacket(packet) => {
-                let datagram = match codec.encode_tunnel_packet(packet) {
-                    Ok(datagram) => datagram,
-                    Err(err) => {
-                        tracing::debug!(?err, ?peer_addr, ?codec, "udp tunnel packet encode error");
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, None)
-            }
-        };
-        match socket.send_to(&datagram, peer_addr).await {
+        let result = socket.send_to(&outbound.datagram, peer_addr).await;
+        drop(outbound._pending);
+        let completion = outbound.completion;
+        match result {
             Ok(_) => {
                 if let Some((completion, payload_len)) = completion {
                     let _ = completion.send(Ok(payload_len));

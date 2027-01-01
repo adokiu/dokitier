@@ -17,6 +17,8 @@ use dokitier_core::{
 use crate::{common::global_ctx::ArcGlobalCtx, socket::tcp::RuntimeTcpSocket};
 
 mod adapters;
+#[cfg(all(test, feature = "quic"))]
+mod loaded_rtt;
 
 pub(crate) struct RuntimeClientProtocolUpgrader {
     adapters: Vec<adapters::ClientAdapter>,

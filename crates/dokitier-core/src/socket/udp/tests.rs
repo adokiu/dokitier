@@ -702,6 +702,92 @@ impl UdpSessionStunResponder<AutoSackVirtualUdpSocket> for BlockingUdpSessionStu
     }
 }
 
+#[tokio::test]
+async fn direct_udp_send_never_overtakes_a_blocked_writer() {
+    #[derive(Default)]
+    struct Socket {
+        sent: Mutex<Vec<u8>>,
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl VirtualUdpSocket for Socket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:11011".parse().unwrap())
+        }
+        fn try_send_datagram(&self, data: &[u8], _: SocketAddr) -> io::Result<usize> {
+            if data == [2] {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.sent.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        async fn send_to(&self, data: &[u8], _: SocketAddr) -> io::Result<usize> {
+            if data == [2] {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+            self.sent.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+    }
+    let socket = Arc::new(Socket::default());
+    let session = UdpSession::identity_standalone(
+        socket.clone(),
+        "127.0.0.1:11012".parse().unwrap(),
+        UdpSessionKind::Quic,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        session.send_unreliable(&[1]).await.unwrap();
+        assert_eq!(*socket.sent.lock().unwrap(), [1]);
+        session.send_unreliable(&[2]).await.unwrap();
+        socket.started.notified().await;
+        session.send_unreliable(&[3]).await.unwrap();
+        assert_eq!(*socket.sent.lock().unwrap(), [1]);
+        socket.resume.notify_one();
+        session.send(&[4]).await.unwrap();
+        session.send_unreliable(&[5]).await.unwrap();
+        assert_eq!(*socket.sent.lock().unwrap(), [1, 2, 3, 4, 5]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn segmented_quic_preserves_order_and_tail_across_ring_capacity() {
+    let local: SocketAddr = "127.0.0.1:11011".parse().unwrap();
+    let remote: SocketAddr = "127.0.0.1:11012".parse().unwrap();
+    let socket = Arc::new(AutoSackVirtualUdpSocket::new(local));
+    let session =
+        UdpSession::identity_standalone(socket.clone(), remote, UdpSessionKind::Quic).unwrap();
+    let data: Vec<u8> = (0..(UDP_SESSION_QUEUE_CAPACITY * 8 + 3))
+        .map(|i| i as u8)
+        .collect();
+    assert!(
+        session
+            .send_segments_unreliable(bytes::Bytes::new(), 0)
+            .await
+            .is_err()
+    );
+    session
+        .send_segments_unreliable(data.clone().into(), 8)
+        .await
+        .unwrap();
+    // Completion of this ordinary datagram fences the queued segments.
+    session.send(b"end").await.unwrap();
+    let packets = socket.sent();
+    let mut expected: Vec<_> = data
+        .chunks(8)
+        .map(|chunk| (chunk.to_vec(), remote))
+        .collect();
+    expected.push((b"end".to_vec(), remote));
+    assert_eq!(packets, expected);
+}
+
 fn create_test_easy_tier_mux_session<S>(
     socket: Arc<S>,
     key: UdpSessionKey,

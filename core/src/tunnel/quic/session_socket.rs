@@ -7,15 +7,20 @@ use std::{
     task::{Context, Poll},
 };
 
+use bytes::{Bytes, BytesMut};
 use dokitier_core::{
     connectivity::transport::ConnectedUdpSession,
-    socket::udp::{UdpSession, UdpSessionSocket},
+    socket::udp::{UdpSession, UdpSessionRecvMeta, UdpSessionSocket},
 };
+use futures::{Stream, stream};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
-use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
+use tokio::sync::{
+    mpsc::{self, Sender, error::TrySendError},
+    oneshot,
+};
 use tokio_util::task::AbortOnDropHandle;
 
 const DATAGRAM_QUEUE_CAPACITY: usize = 1024;
@@ -28,21 +33,19 @@ const MAX_TRANSMIT_SEGMENTS: usize = 64;
 /// endpoint driver iterates over a batch rather than a single packet.
 const MAX_RECEIVE_SEGMENTS: usize = 16;
 
-type SendBatch = Vec<Vec<u8>>;
+struct SendBatch {
+    data: Bytes,
+    segment_size: usize,
+}
 type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
-struct ReceivedDatagram {
-    payload: Vec<u8>,
-    dst_ip: Option<std::net::IpAddr>,
-}
+type Incoming = Pin<Box<dyn Stream<Item = io::Result<(BytesMut, UdpSessionRecvMeta)>> + Send>>;
 
 pub(crate) struct QuicUdpSessionSocket {
-    _session: Arc<dyn UdpSessionSocket>,
     local_addr: std::net::SocketAddr,
     peer_addr: std::net::SocketAddr,
-    incoming: Mutex<Receiver<io::Result<ReceivedDatagram>>>,
+    incoming: Mutex<Incoming>,
     outgoing: Sender<SendBatch>,
-    _recv_task: AbortOnDropHandle<()>,
     _send_task: AbortOnDropHandle<()>,
     _session_guard: Box<dyn Send + Sync>,
 }
@@ -71,38 +74,28 @@ impl QuicUdpSessionSocket {
     }
 
     fn from_session(
-        session: Arc<dyn UdpSessionSocket>,
+        session: Arc<UdpSession>,
         session_guard: Box<dyn Send + Sync>,
     ) -> io::Result<Self> {
         let local_addr = session.local_addr()?;
         let peer_addr = session.peer_addr()?;
-        let (incoming_tx, incoming) = mpsc::channel(DATAGRAM_QUEUE_CAPACITY);
         let (outgoing, mut outgoing_rx) = mpsc::channel::<SendBatch>(DATAGRAM_QUEUE_CAPACITY);
-
-        let recv_session = session.clone();
-        let recv_errors = incoming_tx.clone();
-        let recv_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut buffer = vec![0; 64 * 1024];
-            loop {
-                match recv_session.recv_with_meta(&mut buffer).await {
-                    Ok((length, meta)) => {
-                        let datagram = ReceivedDatagram {
-                            payload: buffer[..length].to_vec(),
-                            dst_ip: meta.dst_ip,
-                        };
-                        if incoming_tx.send(Ok(datagram)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = incoming_tx.send(Err(error)).await;
-                        break;
-                    }
-                }
-            }
-        }));
-
-        let send_session = session.clone();
+        let (send_error, error_rx) = oneshot::channel();
+        // Poll the session ring from Quinn itself. The stream retains the pending
+        // receive across polls, avoiding a second queue and a task wake per packet.
+        let incoming = stream::try_unfold(session.clone(), |session| async move {
+            let packet = session.recv_owned().await?;
+            Ok(Some((packet, session)))
+        });
+        let incoming = stream::select(
+            incoming,
+            stream::once(async move {
+                Err(error_rx.await.unwrap_or_else(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "QUIC UDP sender closed")
+                }))
+            }),
+        );
+        let send_session = session;
         let send_task = AbortOnDropHandle::new(tokio::spawn(async move {
             // Datagrams must reach the wire in the order quinn produced them:
             // concurrent sends complete out of order, QUIC sees the reordering
@@ -113,20 +106,21 @@ impl QuicUdpSessionSocket {
             // advertising `max_transmit_segments`, so the channel hand-off
             // happens once per batch rather than once per packet.
             while let Some(batch) = outgoing_rx.recv().await {
-                if let Err(error) = send_session.send_batch_unreliable(&batch).await {
-                    let _ = recv_errors.send(Err(error)).await;
+                if let Err(error) = send_session
+                    .send_segments_unreliable(batch.data, batch.segment_size)
+                    .await
+                {
+                    let _ = send_error.send(error);
                     return;
                 }
             }
         }));
 
         Ok(Self {
-            _session: session,
             local_addr,
             peer_addr,
-            incoming: Mutex::new(incoming),
+            incoming: Mutex::new(Box::pin(incoming)),
             outgoing,
-            _recv_task: recv_task,
             _send_task: send_task,
             _session_guard: session_guard,
         })
@@ -147,25 +141,26 @@ impl QuicUdpSessionSocket {
             ));
         }
 
-        let batch = match transmit.segment_size {
-            Some(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "QUIC segment size cannot be zero",
-                ));
-            }
-            Some(segment_size) => transmit
-                .contents
-                .chunks(segment_size)
-                .map(<[u8]>::to_vec)
-                .collect(),
-            None => vec![transmit.contents.to_vec()],
-        };
-        self.outgoing.try_send(batch).map_err(map_try_send_error)
+        let segment_size = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len().max(1));
+        if segment_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zero QUIC segment size",
+            ));
+        }
+        // Reserve before copying so an endpoint retry on WouldBlock allocates nothing.
+        let permit = self.outgoing.try_reserve().map_err(map_try_send_error)?;
+        permit.send(SendBatch {
+            data: Bytes::copy_from_slice(transmit.contents),
+            segment_size,
+        });
+        Ok(())
     }
 }
 
-fn map_try_send_error(error: TrySendError<SendBatch>) -> io::Error {
+fn map_try_send_error(error: TrySendError<()>) -> io::Error {
     match error {
         TrySendError::Full(_) => io::Error::new(io::ErrorKind::WouldBlock, "QUIC send queue full"),
         TrySendError::Closed(_) => {
@@ -243,46 +238,32 @@ impl AsyncUdpSocket for QuicUdpSessionSocket {
             if received == max_datagrams {
                 return Poll::Ready(Ok(received));
             }
-            let polled = if received == 0 {
-                Pin::new(&mut *incoming).poll_recv(context)
-            } else {
-                match incoming.try_recv() {
-                    Ok(datagram) => Poll::Ready(Some(datagram)),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                        return Poll::Ready(Ok(received));
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        Poll::Ready(None)
-                    }
-                }
-            };
-            match polled {
-                Poll::Ready(Some(Ok(datagram))) => {
+            match incoming.as_mut().poll_next(context) {
+                Poll::Ready(Some(Ok((payload, packet_meta)))) => {
                     let idx = received;
-                    if buffers[idx].len() < datagram.payload.len() {
+                    if buffers[idx].len() < payload.len() {
                         tracing::debug!(
-                            payload_len = datagram.payload.len(),
+                            payload_len = payload.len(),
                             recv_buf_len = buffers[idx].len(),
                             peer_addr = ?self.peer_addr,
                             "drop oversized QUIC UDP session datagram"
                         );
                         continue;
                     }
-                    buffers[idx][..datagram.payload.len()]
-                        .copy_from_slice(&datagram.payload);
+                    buffers[idx][..payload.len()].copy_from_slice(&payload);
                     meta[idx] = RecvMeta {
                         addr: self.peer_addr,
-                        len: datagram.payload.len(),
-                        stride: datagram.payload.len(),
+                        len: payload.len(),
+                        stride: payload.len(),
                         ecn: None,
-                        dst_ip: datagram.dst_ip,
+                        dst_ip: packet_meta.dst_ip,
                     };
                     received += 1;
                 }
-                Poll::Ready(Some(Err(error))) if received == 0 => {
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Ready(Some(Err(_))) => return Poll::Ready(Ok(received)),
+                // A terminal session error must reach the endpoint even when
+                // it arrives after a partial batch.
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
+                Poll::Ready(None) if received > 0 => return Poll::Ready(Ok(received)),
                 Poll::Ready(None) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
