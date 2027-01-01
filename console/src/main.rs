@@ -303,7 +303,7 @@ fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default
 
 /// Agents send a snapshot every second; a node counts as live only while its
 /// latest snapshot is at most this old.
-const RT_FRESH_SECS: i64 = 5;
+const RT_FRESH_SECS: i64 = 15;
 
 /// The one and only liveness rule.
 ///
