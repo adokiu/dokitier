@@ -4907,8 +4907,40 @@ mod tests {
             connect(i).await;
         }
         wait(true).await;
-        // Age out the same middle node at both ends while all five tunnels
-        // stay up. Wait for actual removal before testing automatic refill.
+        // Pause inbound route updates on the entire chain and age all remote
+        // LSAs by two hours. The data plane must still deliver in both directions.
+        let routes: Vec<_> = peers
+            .iter()
+            .map(|p| p.route_algo_inst.ospf_route().unwrap())
+            .collect();
+        let mut paused = Vec::new();
+        for route in &routes {
+            paused.push(route.pause_inbound_sync_and_age_routes().await);
+        }
+        for (src, dst) in [(0usize, 5usize), (5, 0)] {
+            let mut bytes = [0u8; 64];
+            bytes[0] = 0x45;
+            bytes[3] = 64;
+            bytes[8] = 64;
+            bytes[9] = 17;
+            bytes[12..16].copy_from_slice(&[10, 94, 1, src as u8 + 1]);
+            bytes[20..26].copy_from_slice(&[0x12, 0x34, 0x12, 0x35, 0, 44]);
+            bytes[28] = 83 + src as u8;
+            let target = ip(dst as u8 + 1);
+            set_packet_destination(&mut bytes, target);
+            peers[src]
+                .send_msg_by_ip(ZCPacket::new_with_payload(&bytes), target, true)
+                .await
+                .unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(2), receivers[dst].recv())
+                .await
+                .expect("lost forwarding during route sync outage")
+                .unwrap();
+            assert_eq!(packet.payload()[28], bytes[28]);
+            assert_eq!(packet.payload()[8], 60);
+        }
+        drop(paused);
+        // Then simulate actual loss of the same middle row at both ends.
         for _ in 0..2 {
             let first = peers[0].route_algo_inst.ospf_route().unwrap();
             let last = peers[5].route_algo_inst.ospf_route().unwrap();

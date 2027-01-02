@@ -132,6 +132,7 @@ pub(super) struct ExchangeState {
     pub failures: u32,
     pub missing_since: Option<Instant>,
     pub repair_stage: u8,
+    pub last_supplement: Option<Instant>,
     pub withdrawals: HashMap<PeerId, (u64, Version, Version, bool)>,
     pub repair: BTreeSet<PeerId>,
 }
@@ -287,33 +288,45 @@ impl PeerRouteServiceImpl {
                 break;
             }
         }
+        self.request_rows(&ids, true);
+    }
+
+    // Direct origins can always answer for themselves. Limit third-party
+    // supplements to four admin neighbours even on high-degree hubs.
+    pub(super) fn request_rows(&self, ids: &BTreeSet<PeerId>, missing: bool) {
         if ids.is_empty() {
             return;
         }
         let snapshot = self.cached_interface_peer_snapshot.lock().unwrap().clone();
         let mut count = 0;
         for id in self.list_session_peers() {
-            if matches!(
-                snapshot.identity_types.get(&id),
-                Some(Some(PeerIdentityType::Credential))
-            ) {
-                continue;
-            }
             let Some(session) = self.get_session(id) else {
                 continue;
             };
-            if !ids.contains(&id) && (!session.primary.load(Ordering::Relaxed) || count >= 4) {
+            let can_relay = !matches!(
+                snapshot.identity_types.get(&id),
+                Some(Some(PeerIdentityType::Credential))
+            ) && !self.synced_route_info.is_credential_peer(id);
+            let group = can_relay && count < 4 && session.primary.load(Ordering::Relaxed);
+            if !group && !ids.contains(&id) {
                 continue;
             }
             let _lock = session.lock.lock();
             let mut state = session.exchange.lock();
-            session.missing_peer_ids.lock().extend(ids.iter().copied());
+            let requested = if group {
+                count += 1;
+                ids
+            } else {
+                &BTreeSet::from([id])
+            };
+            if missing {
+                session.missing_peer_ids.lock().extend(requested);
+            }
             if state.negotiated {
-                state.repair.extend(ids.iter().copied());
+                state.repair.extend(requested);
             } else {
                 session.force_full_sync_now();
             }
-            count += 1;
         }
     }
 
@@ -330,6 +343,7 @@ impl PeerRouteServiceImpl {
             let mut state = session.exchange.lock();
             if missing_info.is_empty() && missing_conn.is_empty() {
                 state.repair_stage = 0;
+                state.last_supplement = None;
                 if state.missing_since.take().is_some() {
                     self.health.repairs.fetch_add(1, Ordering::Relaxed);
                 }
@@ -338,7 +352,15 @@ impl PeerRouteServiceImpl {
                     .missing_since
                     .get_or_insert_with(Instant::now)
                     .elapsed();
-                if age >= Duration::from_secs(1) && age < Duration::from_secs(6) {
+                // A repair request can be ACKed while its reverse transfer
+                // is lost. Keep retrying while absent, even after escalation.
+                let interval = if age < Duration::from_secs(8) { 2 } else { 15 };
+                if age >= Duration::from_secs(1)
+                    && state
+                        .last_supplement
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(interval))
+                {
+                    state.last_supplement = Some(Instant::now());
                     ask.extend(missing_info);
                     ask.extend(missing_conn);
                 }
@@ -363,32 +385,9 @@ impl PeerRouteServiceImpl {
                 resets.push(id);
             }
         }
-        if !ask.is_empty() {
-            for id in peers
-                .iter()
-                .filter(|id| {
-                    !self.synced_route_info.is_credential_peer(**id)
-                        && self
-                            .get_session(**id)
-                            .is_some_and(|s| s.primary.load(Ordering::Relaxed))
-                })
-                .take(4)
-            {
-                if let Some(session) = self.get_session(*id) {
-                    let _lock = session.lock.lock();
-                    let mut state = session.exchange.lock();
-                    if state.negotiated {
-                        state.repair.extend(ask.iter().take(128).copied());
-                        // A requested supplement may return over this other
-                        // session. Preserve solicitation across RPC retries.
-                        session
-                            .missing_peer_ids
-                            .lock()
-                            .extend(ask.iter().take(128).copied());
-                    }
-                }
-            }
-        }
+        // Queue the complete set. exchange_request limits each RPC to 128
+        // IDs and removes only acknowledged IDs, so later IDs cannot starve.
+        self.request_rows(&ask, true);
         resets
     }
 }

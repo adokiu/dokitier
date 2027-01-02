@@ -12,6 +12,83 @@ pub(super) struct Published {
     pub v6: Arc<PrefixMap<Ipv6Cidr, PeerIdVersion>>,
 }
 
+impl Published {
+    // Reachability by ID is not sufficient: IP lookup happens before packet
+    // forwarding. Check both completeness and ownership. Multiple nodes may
+    // legitimately advertise an address, so do not prescribe a tie-break.
+    pub(super) fn matches_snapshot(
+        &self,
+        me: PeerId,
+        snapshot: &OspfRouteSnapshot,
+        active: &HashSet<PeerId>,
+    ) -> bool {
+        let lookup = snapshot.lookup();
+        let eligible =
+            |id: &PeerId| active.contains(id) && !snapshot.suppressed_peer_ids.contains(id);
+        let direct = |hop: &PeerId| {
+            eligible(hop)
+                && lookup
+                    .conn_map
+                    .get(&me)
+                    .is_some_and(|r| r.connected_peers.contains(hop))
+                && lookup
+                    .conn_map
+                    .get(hop)
+                    .is_some_and(|r| r.connected_peers.contains(&me))
+        };
+        if self
+            .hops
+            .iter()
+            .chain(&self.cost)
+            .any(|(dst, hop)| *dst != me && (*hop == me || !direct(hop)))
+        {
+            return false;
+        }
+        for row in &snapshot.peer_infos {
+            if !eligible(&row.peer_id) {
+                continue;
+            }
+            if let Some(addr) = row.info.ipv4_addr
+                && !self.ipv4.contains_key(&Ipv4Addr::from(addr))
+            {
+                return false;
+            }
+            for addr in [
+                row.info.ipv6_addr.and_then(|ip| ip.address),
+                row.info
+                    .ipv6_public_addr_lease
+                    .as_ref()
+                    .and_then(|ip| ip.address),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !self.ipv6.contains_key(&Ipv6Addr::from(addr)) {
+                    return false;
+                }
+            }
+        }
+        self.ipv4.iter().all(|(ip, id)| {
+            eligible(id)
+                && lookup
+                    .peer_info(*id)
+                    .and_then(|p| p.ipv4_addr)
+                    .map(Ipv4Addr::from)
+                    == Some(*ip)
+        }) && self.ipv6.iter().all(|(ip, id)| {
+            eligible(id)
+                && lookup.peer_info(*id).is_some_and(|p| {
+                    p.ipv6_addr.and_then(|x| x.address).map(Ipv6Addr::from) == Some(*ip)
+                        || p.ipv6_public_addr_lease
+                            .as_ref()
+                            .and_then(|x| x.address)
+                            .map(Ipv6Addr::from)
+                            == Some(*ip)
+                })
+        })
+    }
+}
+
 fn hops(table: &OspfRouteTable) -> HashMap<PeerId, PeerId> {
     table
         .next_hop_map

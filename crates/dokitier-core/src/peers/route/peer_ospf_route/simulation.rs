@@ -510,3 +510,259 @@ fn submillisecond_paths_are_compared_before_rounding_and_old_links_still_work() 
     table.build_from_snapshot(1, &snapshot, Some(RouteCostMode::MinLatency), &calc);
     assert_eq!(table.get_next_hop(3).unwrap().next_hop_peer_id, 3);
 }
+
+#[tokio::test]
+async fn reachable_old_bridge_is_revalidated_without_evicting_its_subtree() {
+    let (route, _rpc) = test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+    let service = &route.service_impl;
+    service.update_my_infos().await;
+    let session = service.get_or_create_session(2);
+    session.exchange.lock().negotiated = true;
+    for (id, adjacent) in [(2, vec![1, 3]), (3, vec![2, 4]), (4, vec![3])] {
+        install_peer_info(service, id, vec![], false);
+        install_conn_row(service, id, adjacent);
+    }
+    let db = &service.synced_route_info;
+    db.version.inc();
+    service.rebuild_and_cache();
+    let before = db.version.get();
+    assert_eq!(service.forwarding_hop(4, false), Some(2));
+    db.peer_infos.write().get_mut(&3).unwrap().last_update =
+        Some((SystemTime::now() - Duration::from_secs(7200)).into());
+    service.clear_expired_peer().await;
+    assert_eq!(service.forwarding_hop(4, false), Some(2));
+    assert_eq!(db.version.get(), before);
+    assert!(db.list_withdrawn_peer_infos().is_empty());
+    assert!(session.exchange.lock().repair.remove(&3));
+    service.clear_expired_peer().await;
+    assert!(session.exchange.lock().repair.is_empty());
+    // A real link loss still invalidates the path.
+    install_conn_row(service, 2, [1]);
+    db.version.inc();
+    service.rebuild_and_cache();
+    assert_eq!(service.forwarding_hop(4, false), None);
+    service.clear_expired_peer().await;
+    assert!(db.peer_infos.read().contains_key(&3));
+    service.unreachable_since.lock().get_mut(&3).unwrap().1 =
+        Instant::now() - REMOVE_UNREACHABLE_PEER_INFO_AFTER;
+    service.clear_expired_peer().await;
+    assert!(!db.peer_infos.read().contains_key(&3));
+}
+
+#[tokio::test]
+async fn metadata_alone_requests_the_missing_adjacency_immediately() {
+    let (route, _rpc) = test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+    let service = &route.service_impl;
+    service.update_my_infos().await;
+    service.get_or_create_session(2);
+    let info = RoutePeerInfo {
+        peer_id: 2,
+        boot_epoch: 11,
+        version: 3,
+        ..Default::default()
+    };
+    let response = route
+        .session_mgr
+        .do_sync_route_info(
+            2,
+            10,
+            true,
+            Some(vec![info.clone()]),
+            Some(vec![raw_route_peer_info(&info)]),
+            None,
+            None,
+            vec![],
+            vec![],
+            Some(RouteExchange::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.missing_conn_peer_ids, vec![2]);
+    assert!(response.missing_peer_ids.is_empty());
+}
+
+#[test]
+fn idle_audit_detects_missing_ip_and_invalid_first_hop() {
+    let service = graph(32);
+    let addr = Ipv4Addr::new(10, 23, 0, 11);
+    let addr6: Ipv6Addr = "fd00::11".parse().unwrap();
+    {
+        let mut db = service.synced_route_info.peer_infos.write();
+        let p = db.get_mut(&11).unwrap();
+        p.ipv4_addr = Some(addr.into());
+        p.ipv6_addr = Some(Ipv6Inet::new(addr6, 64).unwrap().into());
+    }
+    service.rebuild_and_cache();
+    let snapshot = service
+        .published
+        .swap(Arc::new(forwarding::Published::default()));
+    let mut broken = Arc::try_unwrap(snapshot).ok().unwrap();
+    let hop = broken.hops[&11];
+    broken.hops.insert(11, 11);
+    service.published.store(Arc::new(broken));
+    service.audit_forwarding();
+    assert_eq!(service.forwarding_hop(11, false), Some(hop));
+    for v6 in [false, true] {
+        let old = service
+            .published
+            .swap(Arc::new(forwarding::Published::default()));
+        let mut broken = Arc::try_unwrap(old).ok().unwrap();
+        if v6 {
+            broken.ipv6.remove(&addr6);
+        } else {
+            broken.ipv4.remove(&addr);
+        }
+        service.published.store(Arc::new(broken));
+        service.audit_forwarding();
+        let view = service.published.load();
+        assert_eq!(view.ipv4.get(&addr), Some(&11));
+        assert_eq!(view.ipv6.get(&addr6), Some(&11));
+    }
+}
+
+#[test]
+fn long_outage_retries_every_page_after_ack_without_repair() {
+    let service = graph(300);
+    let session = service.get_or_create_session(2);
+    let db = &service.synced_route_info;
+    let ids: BTreeSet<_> = (3..=272).collect();
+    for id in &ids {
+        db.peer_infos.write().get_mut(id).unwrap().version = 0;
+    }
+    session.missing_peer_ids.lock().extend(&ids);
+    {
+        let mut state = session.exchange.lock();
+        state.negotiated = true;
+        state.missing_since = Some(Instant::now() - Duration::from_secs(2970));
+        state.repair_stage = 2;
+        state.last_supplement = Some(Instant::now() - Duration::from_secs(16));
+    }
+    let peers = BTreeSet::from([2]);
+    for _ in 0..2 {
+        assert!(service.repair_sessions(&peers).is_empty());
+        let mut seen = BTreeSet::new();
+        for count in [128, 128, 14] {
+            let mut state = session.exchange.lock();
+            let (msg, _) = db.exchange_request(&state, false);
+            assert_eq!(msg.repair_ids.len(), count);
+            for id in msg.repair_ids {
+                assert!(seen.insert(id));
+                assert!(state.repair.remove(&id));
+            }
+        }
+        assert_eq!(seen, ids);
+        assert!(service.repair_sessions(&peers).is_empty());
+        assert!(session.exchange.lock().repair.is_empty());
+        session.exchange.lock().last_supplement = Some(Instant::now() - Duration::from_secs(16));
+    }
+    for id in &ids {
+        db.peer_infos.write().get_mut(id).unwrap().version = 2;
+    }
+    assert!(service.repair_sessions(&peers).is_empty());
+    assert!(session.missing_peer_ids.lock().is_empty());
+    assert!(session.exchange.lock().missing_since.is_none());
+}
+
+#[test]
+fn adjacency_before_metadata_never_combines_different_boots() {
+    for epoch in [12, 13] {
+        let service = test_service_impl(1);
+        let db = &service.synced_route_info;
+        db.fill_empty_peer_info(&BTreeSet::from([3]));
+        let links = |boot_epoch, version| {
+            db.update_conn_info_one_peer(
+                &PeerIdVersion {
+                    peer_id: 3,
+                    boot_epoch,
+                    version,
+                },
+                BTreeSet::from([2]),
+            )
+        };
+        assert!(links(12, 77));
+        assert!(!links(13, 0));
+        let update = |boot_epoch| {
+            let info = RoutePeerInfo {
+                peer_id: 3,
+                peer_route_id: boot_epoch,
+                boot_epoch,
+                version: 1,
+                ..Default::default()
+            };
+            db.update_peer_infos(
+                1,
+                1,
+                2,
+                std::slice::from_ref(&info),
+                &[raw_route_peer_info(&info)],
+            )
+            .unwrap();
+        };
+        update(11);
+        assert_eq!(db.peer_infos.read().get(&3).unwrap().version, 0);
+        let summary = db.build_route_info_summary();
+        let row = summary.iter().find(|row| row.peer_id == 3).unwrap();
+        assert_eq!((row.boot_epoch, row.conn_info_version), (12, 77));
+        update(epoch);
+        assert_eq!(db.peer_infos.read().get(&3).unwrap().boot_epoch, epoch);
+        assert_eq!(db.conn_map.read().contains_key(&3), epoch == 12);
+        if epoch == 13 {
+            assert!(links(13, 1));
+        }
+    }
+}
+
+#[test]
+fn neighbour_gc_cannot_expand_an_origin_withdrawal() {
+    let origin = WithdrawnPeerInfo {
+        peer_id: 3,
+        boot_epoch: 10,
+        peer_info_version: 100,
+        conn_info_version: 77,
+        by_origin: true,
+        ..Default::default()
+    };
+    let local = WithdrawnPeerInfo {
+        by_origin: false,
+        peer_info_version: 200,
+        conn_info_version: 90,
+        ..origin
+    };
+    for withdrawals in [[local, origin], [origin, local]] {
+        let service = test_service_impl(1);
+        let db = &service.synced_route_info;
+        db.withdraw_peer_infos(1, &withdrawals);
+        let sent = db.list_withdrawn_peer_infos();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].by_origin);
+        assert_eq!(
+            (sent[0].peer_info_version, sent[0].conn_info_version),
+            (100, 77)
+        );
+        let info = RoutePeerInfo {
+            peer_id: 3,
+            peer_route_id: 10,
+            boot_epoch: 10,
+            version: 200,
+            ..Default::default()
+        };
+        db.update_peer_infos(
+            1,
+            1,
+            2,
+            std::slice::from_ref(&info),
+            &[raw_route_peer_info(&info)],
+        )
+        .unwrap();
+        assert_eq!(db.peer_infos.read().get(&3).unwrap().version, 200);
+        // A late replay guards older copies, but cannot suppress a request for
+        // the adjacency of the newer, still-live announcement.
+        db.withdraw_peer_infos(1, &[origin]);
+        let session = service.get_or_create_session(2);
+        session.missing_peer_ids.lock().insert(3);
+        assert_eq!(
+            service.collect_missing_peer_ids(&session, None, false, &[]),
+            (vec![], vec![3])
+        );
+    }
+}
