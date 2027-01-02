@@ -7,6 +7,45 @@ use super::*;
 const MEMBER: SharedVirtualNicMemberId = uuid::Uuid::from_u128(1);
 const REGISTRATION: SharedVirtualNicMemberRegistrationId = uuid::Uuid::from_u128(10);
 
+#[tokio::test]
+async fn tun_offload_respects_single_thread_runtime() {
+    assert_eq!(
+        select_tun_handle(true, 4).id(),
+        tokio::runtime::Handle::current().id()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tun_offload_separates_workers_and_preserves_order_and_shutdown() {
+    let instance = tokio::runtime::Handle::current();
+    assert_eq!(select_tun_handle(false, 4).id(), instance.id());
+    assert_eq!(select_tun_handle(true, 1).id(), instance.id());
+    let tun = select_tun_handle(true, 2);
+    assert_ne!(tun.id(), instance.id());
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn_on(
+        async move {
+            let id = tokio::runtime::Handle::current().id();
+            for seq in 0..1024 {
+                tx.send((id, seq)).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        },
+        &tun,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for seq in 0..1024 {
+            assert_eq!(rx.recv().await, Some((tun.id(), seq)));
+        }
+        tasks.shutdown().await;
+        assert_eq!(rx.recv().await, None);
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(target_os = "windows")]
 #[tokio::test]
 #[ignore = "requires Administrator privileges and wintun.dll"]

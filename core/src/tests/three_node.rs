@@ -687,6 +687,7 @@ fn get_public_ipv6_config(
         network_name: "public_ipv6_auto_addr_test".to_string(),
         network_secret: Some("public_ipv6_auto_addr_secret".to_string()),
         network_secret_digest: None,
+        p2p_group: None,
     });
     config.set_listeners(vec!["tcp://0.0.0.0:11010".parse().unwrap()]);
     let mut flags = config.get_flags();

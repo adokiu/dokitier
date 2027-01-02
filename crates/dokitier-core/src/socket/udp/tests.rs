@@ -703,6 +703,65 @@ impl UdpSessionStunResponder<AutoSackVirtualUdpSocket> for BlockingUdpSessionStu
 }
 
 #[tokio::test]
+async fn quic_gso_stops_at_backpressure_and_retries_only_the_unsent_suffix() {
+    #[derive(Default)]
+    struct Socket {
+        batches: Mutex<Vec<usize>>,
+        sent: Mutex<Vec<Vec<u8>>>,
+    }
+    #[async_trait]
+    impl VirtualUdpSocket for Socket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:11011".parse().unwrap())
+        }
+        fn try_send_gso(&self, data: &[u8], size: u16, _: SocketAddr) -> io::Result<()> {
+            let mut batches = self.batches.lock().unwrap();
+            batches.push(data.len());
+            match batches.len() {
+                2 => return Err(io::ErrorKind::WouldBlock.into()),
+                3 => return Err(io::ErrorKind::Unsupported.into()),
+                _ => {}
+            }
+            self.sent
+                .lock()
+                .unwrap()
+                .extend(data.chunks(size as usize).map(<[u8]>::to_vec));
+            Ok(())
+        }
+        fn try_send_datagram(&self, data: &[u8], _: SocketAddr) -> io::Result<usize> {
+            self.sent.lock().unwrap().push(data.to_vec());
+            Ok(data.len())
+        }
+        async fn send_to(&self, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+            panic!("unexpected queued send")
+        }
+        async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+    }
+    let socket = Arc::new(Socket::default());
+    let session = UdpSession::identity_standalone(
+        socket.clone(),
+        "127.0.0.1:11012".parse().unwrap(),
+        UdpSessionKind::Quic,
+    )
+    .unwrap();
+    let tx = session;
+    let data = (0..71u8).collect::<Vec<_>>();
+    let sent = tx.try_send_quic_segments(&data, 4).unwrap();
+    assert_eq!(sent, 64);
+    assert_eq!(tx.try_send_quic_segments(&data[sent..], 4).unwrap(), 7);
+    assert_eq!(tx.try_send_quic_segments(&[71; 5], 4).unwrap(), 5);
+    assert_eq!(*socket.batches.lock().unwrap(), [64, 7, 7]);
+    let expected: Vec<_> = data
+        .chunks(4)
+        .chain([71; 5].chunks(4))
+        .map(<[u8]>::to_vec)
+        .collect();
+    assert_eq!(*socket.sent.lock().unwrap(), expected);
+}
+
+#[tokio::test]
 async fn direct_udp_send_never_overtakes_a_blocked_writer() {
     #[derive(Default)]
     struct Socket {

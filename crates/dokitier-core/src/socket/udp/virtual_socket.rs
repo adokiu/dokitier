@@ -55,6 +55,12 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
         Err(io::ErrorKind::WouldBlock.into())
     }
 
+    /// Send a complete batch of equal-sized UDP datagrams, with an optional
+    /// short last datagram. On error no datagram may have been sent.
+    fn try_send_gso(&self, _data: &[u8], _segment: u16, _addr: SocketAddr) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 
     async fn send_to_with_meta(

@@ -451,6 +451,7 @@ pub(crate) struct UdpSessionTx {
     socket: Weak<dyn VirtualUdpSocket>,
     peer: SocketAddr,
     pending: Arc<()>,
+    gso_disabled: bool,
 }
 
 impl UdpSessionTx {
@@ -711,7 +712,25 @@ impl UdpSession {
         }
         let socket = tx.socket.upgrade().ok_or_else(udp_session_closed_error)?;
         let mut sent = 0;
-        for segment in data.chunks(segment_size) {
+        // Submit only segments Quinn already produced. Bound the burst and
+        // stay below the IPv4 UDP payload limit even for large custom MTUs.
+        while !tx.gso_disabled && data.len() - sent > segment_size {
+            let batch_size = (65_507 / segment_size).min(16) * segment_size;
+            let remaining = &data[sent..];
+            let batch = &remaining[..remaining.len().min(batch_size)];
+            match socket.try_send_gso(batch, segment_size as u16, tx.peer) {
+                Ok(()) => sent += batch.len(),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(sent),
+                Err(err) if err.kind() == io::ErrorKind::WriteZero => return Err(err),
+                Err(err) => {
+                    // Older kernels, virtual sockets and some routes cannot
+                    // segment UDP. Retry only the untouched suffix, in order.
+                    tracing::debug!(?err, "using individual QUIC datagrams");
+                    tx.gso_disabled = true;
+                }
+            }
+        }
+        for segment in data[sent..].chunks(segment_size) {
             match socket.try_send_datagram(segment, tx.peer) {
                 Ok(n) if n == segment.len() => sent += n,
                 Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
@@ -819,6 +838,7 @@ impl UdpSession {
                 socket: weak_socket,
                 peer: peer_addr,
                 pending: Arc::new(()),
+                gso_disabled: false,
             }),
             closed: rings.close_rx,
             _cleanup: UdpSessionCleanup {

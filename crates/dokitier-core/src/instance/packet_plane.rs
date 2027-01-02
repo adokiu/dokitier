@@ -41,16 +41,42 @@ impl CorePacketPlane {
         }
     }
 
-    pub async fn send_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
+    fn ip_target(&self, packet: &HostPacket) -> anyhow::Result<Option<(IpAddr, bool)>> {
         let meta = parse_ip_packet(packet.payload())?;
         let source_is_local = self.peer_manager.is_local_virtual_ip(&meta.source);
         if matches!(meta.source, IpAddr::V6(ip) if ip.is_unicast_link_local()) && !source_is_local {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some((meta.destination, source_is_local)))
+    }
+
+    pub async fn send_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
+        let Some((destination, local)) = self.ip_target(&packet)? else {
+            return Ok(());
+        };
         self.peer_manager
-            .send_msg_by_ip(packet.into_core_packet(), meta.destination, source_is_local)
+            .send_msg_by_ip(packet.into_core_packet(), destination, local)
             .await
             .map_err(Into::into)
+    }
+
+    /// Dispatch a burst already read from a single native device, in order.
+    pub async fn send_ip_burst(
+        &self,
+        packets: &mut Vec<HostPacket>,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        let valid = packets
+            .drain(..)
+            .filter_map(|packet| match self.ip_target(&packet) {
+                Ok(Some((ip, local))) => Some((packet.into_core_packet(), ip, local)),
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::debug!(?err, "invalid TUN packet");
+                    None
+                }
+            });
+        self.peer_manager.send_ip_burst(valid, runtime).await;
     }
 
     pub async fn send_local_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {

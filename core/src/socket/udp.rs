@@ -81,6 +81,33 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         self.socket.try_send_to(data, addr)
     }
 
+    #[cfg(target_os = "linux")]
+    fn try_send_gso(&self, data: &[u8], segment: u16, addr: SocketAddr) -> std::io::Result<()> {
+        use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrStorage, sendmsg};
+        use std::{io, os::fd::AsRawFd};
+
+        // Use a per-message UDP_SEGMENT control message. This socket may also
+        // carry non-QUIC traffic, so never change the socket-wide segment size.
+        if segment == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let dst = SockaddrStorage::from(addr);
+        self.socket.try_io(tokio::io::Interest::WRITABLE, || {
+            let sent = sendmsg(
+                self.socket.as_raw_fd(),
+                &[io::IoSlice::new(data)],
+                &[ControlMessage::UdpGsoSegments(&segment)],
+                MsgFlags::MSG_DONTWAIT,
+                Some(&dst),
+            )
+            .map_err(io::Error::from)?;
+            if sent != data.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            Ok(())
+        })
+    }
+
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
         self.socket.send_to(data, addr).await
     }
@@ -211,6 +238,36 @@ mod tests {
     use crate::host_runtime::native_host_runtime;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_gso_preserves_datagram_boundaries_and_short_tail() {
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let tx = RuntimeUdpSocket::new(Arc::new(UdpSocket::bind(addr).await.unwrap()));
+            let rx = UdpSocket::bind(addr).await.unwrap();
+            let dst = rx.local_addr().unwrap();
+            let data = [vec![1; 1200], vec![2; 1200], vec![3; 57]].concat();
+            tx.socket.writable().await.unwrap();
+            if let Err(err) = tx.try_send_gso(&data, 1200, dst) {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(nix::libc::ENOPROTOOPT | nix::libc::EOPNOTSUPP)
+                ) {
+                    continue;
+                }
+                panic!("GSO send failed: {err}");
+            }
+            let mut buf = [0; 3000];
+            for expected in data.chunks(1200) {
+                let len =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(&buf[..len], expected);
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

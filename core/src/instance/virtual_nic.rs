@@ -20,15 +20,15 @@ use dokitier_core::{
     packet::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
     tunnel::{
         StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        framed::{FramedWriter, ZCPacketToBytes, reserve_buf},
+        framed::{FramedWriter, ZCPacketToBytes},
         wrapper::TunnelWrapper,
     },
 };
 
 use byteorder::WriteBytesExt as _;
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use cidr::{Ipv4Inet, Ipv6Inet};
-use futures::{SinkExt, Stream, StreamExt, lock::BiLock, ready};
+use futures::{FutureExt, SinkExt, Stream, StreamExt, lock::BiLock, ready};
 use pin_project_lite::pin_project;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -44,7 +44,9 @@ use zerocopy::{NativeEndian, NetworkEndian};
 #[cfg(target_os = "windows")]
 use crate::common::ifcfg::RegistryManager;
 
-use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
+use super::shared_virtual_nic::{
+    ArcSharedVirtualNicRegistry, SharedVirtualNicMember, tun_forwarding_handle,
+};
 
 pin_project! {
     pub struct TunStream {
@@ -71,32 +73,31 @@ impl TunStream {
     }
 }
 
+fn tun_read_buffer(storage: &mut BytesMut, offset: usize) -> ReadBuf<'_> {
+    const READ_SIZE: usize = 2500;
+    // Keep enough headroom and tail space even when the previous read
+    // left exactly READ_SIZE bytes in the allocation. Split only on success.
+    if storage.len() < offset + READ_SIZE + TAIL_RESERVED_SIZE {
+        *storage = BytesMut::zeroed(16 * 1024);
+    }
+    ReadBuf::new(&mut storage[offset..offset + READ_SIZE])
+}
+
 impl Stream for TunStream {
     type Item = StreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
         let self_mut = self.project();
         let mut g = ready!(self_mut.l.poll_lock(cx));
-        reserve_buf(self_mut.cur_buf, 2500, 4 * 1024);
-        if self_mut.cur_buf.is_empty() {
-            unsafe {
-                self_mut.cur_buf.set_len(*self_mut.payload_offset);
-            }
-        }
-        let buf = self_mut.cur_buf.chunk_mut().as_mut_ptr();
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf, 2500) };
-        let mut buf = ReadBuf::new(buf);
-
+        let offset = *self_mut.payload_offset;
+        let mut buf = tun_read_buffer(self_mut.cur_buf, offset);
         let ret = ready!(g.as_pin_mut().poll_read(cx, &mut buf));
         let len = buf.filled().len();
         if len == 0 {
             return Poll::Ready(None);
         }
-        unsafe { self_mut.cur_buf.advance_mut(len + TAIL_RESERVED_SIZE) };
-
-        let mut ret_buf = self_mut.cur_buf.split();
-        let cur_len = ret_buf.len();
-        ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
+        let mut ret_buf = self_mut.cur_buf.split_to(offset + len + TAIL_RESERVED_SIZE);
+        ret_buf.truncate(offset + len);
 
         match ret {
             Ok(_) => Poll::Ready(Some(Ok(ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC)))),
@@ -216,6 +217,14 @@ impl AsyncWrite for TunAsyncWrite {
         g.as_pin_mut().poll_write(cx, buf)
     }
 
+    #[cfg(target_os = "linux")]
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        // Linux TUN accepts a whole packet per write. The device's flush is
+        // a no-op, so another BiLock and writable poll would only delay ACKs.
+        Poll::Ready(Ok(()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         let self_mut = self.project();
         let mut g = ready!(self_mut.l.poll_lock(cx));
@@ -688,7 +697,12 @@ impl VirtualNic {
             }
         }
 
-        let dev = AsyncDevice::new(dev)?;
+        // Register readiness with the same reactor that drives TUN reads.
+        let dev = {
+            let handle = tun_forwarding_handle();
+            let _entered = handle.enter();
+            AsyncDevice::new(dev)?
+        };
 
         {
             // set mtu by ourselves, rust-tun does not handle it correctly on windows
@@ -1221,53 +1235,109 @@ impl NicCtx {
     fn do_forward_nic_to_peers_task(
         &mut self,
         mut stream: Pin<Box<dyn ZCPacketStream>>,
-    ) -> Result<(), Error> {
-        // read from nic and write to corresponding tunnel
+        handle: &tokio::runtime::Handle,
+    ) {
         let packet_plane = self.packet_plane.clone();
         let close_notifier = self.close_notifier.clone();
-        self.tasks.spawn(async move {
-            while let Some(ret) = stream.next().await {
-                if ret.is_err() {
-                    tracing::error!("read from nic failed: {:?}", ret);
-                    break;
+        let runtime = tokio::runtime::Handle::current();
+        let parallel =
+            self.global_ctx.get_flags().enable_encryption && runtime.metrics().num_workers() > 1;
+        self.tasks.spawn_on(
+            async move {
+                const MAX_BURST: usize = 32;
+                let mut burst = Vec::new();
+                while let Some(ret) = stream.next().await {
+                    let Ok(packet) = ret else {
+                        tracing::error!(?ret, "read from nic failed");
+                        break;
+                    };
+                    // Never defer a ping or ACK to form a batch. While busy,
+                    // drain only immediately available large packets and stop
+                    // at the next small packet so it keeps its position.
+                    if !parallel || packet.payload_len() < 512 {
+                        Self::do_forward_nic_to_peers(packet, &packet_plane).await;
+                        continue;
+                    }
+                    burst.push(HostPacket::from_tun_packet(packet));
+                    let mut small = None;
+                    let mut closed = false;
+                    while burst.len() < MAX_BURST {
+                        match stream.next().now_or_never() {
+                            None => break,
+                            Some(Some(Ok(next))) if next.payload_len() < 512 => {
+                                small = Some(next);
+                                break;
+                            }
+                            Some(Some(Ok(next))) => burst.push(HostPacket::from_tun_packet(next)),
+                            Some(other) => {
+                                tracing::debug!(?other, "TUN stream ended during burst");
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if burst.len() < 16 {
+                        for packet in burst.drain(..) {
+                            if let Err(err) = packet_plane.send_ip_packet(packet).await {
+                                tracing::debug!(?err, "TUN send failed");
+                            }
+                        }
+                    } else {
+                        packet_plane.send_ip_burst(&mut burst, &runtime).await;
+                    }
+                    if let Some(packet) = small {
+                        Self::do_forward_nic_to_peers(packet, &packet_plane).await;
+                    }
+                    if closed {
+                        break;
+                    }
                 }
-                Self::do_forward_nic_to_peers(ret.unwrap(), packet_plane.as_ref()).await;
-            }
-            close_notifier.notify_one();
-            tracing::error!("nic closed when recving from it");
-        });
-
-        Ok(())
+                close_notifier.notify_one();
+                tracing::error!("nic closed when recving from it");
+            },
+            handle,
+        );
     }
 
-    fn do_forward_peers_to_nic(&mut self, mut sink: Pin<Box<dyn ZCPacketSink>>) {
+    fn do_forward_peers_to_nic(
+        &mut self,
+        mut sink: Pin<Box<dyn ZCPacketSink>>,
+        handle: &tokio::runtime::Handle,
+    ) {
         let channel = self.peer_packet_receiver.clone();
         let close_notifier = self.close_notifier.clone();
-        self.tasks.spawn(async move {
-            // unlock until coroutine finished
-            let mut channel = channel.lock().await;
-            while let Some(packet) = channel.recv().await {
-                tracing::trace!(
-                    "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
-                    packet
-                );
-                let ret = sink.send(packet.into_tun_packet()).await;
-                if ret.is_err() {
-                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+        self.tasks.spawn_on(
+            async move {
+                // unlock until coroutine finished
+                let mut channel = channel.lock().await;
+                while let Some(packet) = channel.recv().await {
+                    tracing::trace!(
+                        "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
+                        packet
+                    );
+                    let ret = sink.send(packet.into_tun_packet()).await;
+                    if ret.is_err() {
+                        tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+                    }
                 }
-            }
-            close_notifier.notify_one();
-            tracing::error!("nic closed when sending to it");
-        });
+                close_notifier.notify_one();
+                tracing::error!("nic closed when sending to it");
+            },
+            handle,
+        );
     }
 
-    fn start_tunnel_forwarding(&mut self, tunnel: Box<dyn Tunnel>) -> Result<(), Error> {
+    fn start_tunnel_forwarding(&mut self, tunnel: Box<dyn Tunnel>) {
         let (stream, sink) = tunnel.split();
 
-        self.do_forward_nic_to_peers_task(stream)?;
-        self.do_forward_peers_to_nic(sink);
-
-        Ok(())
+        let handle = tun_forwarding_handle();
+        tracing::info!(target: "CORE",
+            separate_tun_workers = handle.id() != tokio::runtime::Handle::current().id(),
+            tun_workers = handle.metrics().num_workers(),
+            "starting ordered TUN forwarding"
+        );
+        self.do_forward_nic_to_peers_task(stream, &handle);
+        self.do_forward_peers_to_nic(sink, &handle);
     }
 
     #[cfg(target_os = "windows")]
@@ -1582,7 +1652,7 @@ impl NicCtx {
             }
         };
 
-        self.start_tunnel_forwarding(tunnel)?;
+        self.start_tunnel_forwarding(tunnel);
 
         // Assign IPv4 address if provided
         if let Some(ipv4_addr) = ipv4_addr {
@@ -1702,7 +1772,7 @@ impl NicCtx {
 
         self.global_ctx.set_tun_device_ready(ifname);
 
-        self.start_tunnel_forwarding(tunnel)?;
+        self.start_tunnel_forwarding(tunnel);
 
         Ok(())
     }
@@ -1713,6 +1783,26 @@ mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
     use super::{NicCtx, VirtualNic};
+
+    #[test]
+    fn tun_buffer_preserves_header_and_tail_across_refills() {
+        use super::{BytesMut, TAIL_RESERVED_SIZE, ZCPacketType, tun_read_buffer};
+        let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        let mut storage = BytesMut::zeroed(2500);
+        let mut packets = Vec::new();
+        for size in [2500, 64, 1300].into_iter().cycle().take(64) {
+            let mut buf = tun_read_buffer(&mut storage, offset);
+            buf.put_slice(&vec![42; size]);
+            let mut frame = storage.split_to(offset + size + TAIL_RESERVED_SIZE);
+            frame.truncate(offset + size);
+            packets.push(frame);
+        }
+        for packet in packets {
+            assert!(packet.capacity() >= packet.len() + TAIL_RESERVED_SIZE);
+            assert!(packet[..offset].iter().all(|b| *b == 0));
+            assert!(packet[offset..].iter().all(|b| *b == 42));
+        }
+    }
 
     #[cfg(target_os = "windows")]
     #[rstest::rstest]

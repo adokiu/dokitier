@@ -46,6 +46,25 @@ static SHARED_VIRTUAL_NIC_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
         .expect("failed to build shared virtual nic runtime")
 });
 
+// TUN and tunnel tasks already communicate over bounded queues. Running
+// both on the same Tokio pool can chain their wakeups on a single worker.
+// Reuse the process-wide TUN pool, keeping one reader and writer per device.
+pub(super) fn tun_forwarding_handle() -> tokio::runtime::Handle {
+    let enabled =
+        cfg!(target_os = "linux") && std::env::var("DOKITIER_TUN_OFFLOAD").as_deref() != Ok("0");
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    select_tun_handle(enabled, cpus)
+}
+
+fn select_tun_handle(enabled: bool, cpus: usize) -> tokio::runtime::Handle {
+    let current = tokio::runtime::Handle::current();
+    if enabled && cpus > 1 && current.metrics().num_workers() > 1 {
+        SHARED_VIRTUAL_NIC_RUNTIME.handle().clone()
+    } else {
+        current
+    }
+}
+
 pub struct SharedVirtualNic {
     nic: Arc<Mutex<VirtualNic>>,
     ifcfg: SharedIfConfig,

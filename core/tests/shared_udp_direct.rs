@@ -56,12 +56,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dokitier::instance::factory::NativeCoreInstance;
+use dokitier::instance::factory::{NativeCoreInstance, create_native_instance};
 use dokitier::shared_listener;
 use dokitier::shared_listener_handoff;
-use dokitier_core::config::NetworkIdentity;
-use dokitier_core::config::toml::{ConfigLoader as _, TomlConfig};
-use dokitier_core::instance::factory::create_native_instance;
+use dokitier_core::config::toml::{ConfigLoader as _, NetworkIdentity, TomlConfig};
 use dokitier_core::peers::peer_manager::PeerManagerCore;
 use dokitier_core::socket::udp::{new_network_announce_packet, new_sack_packet, new_syn_packet};
 use tokio::net::UdpSocket;

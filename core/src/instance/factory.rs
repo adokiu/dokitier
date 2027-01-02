@@ -154,6 +154,15 @@ impl NativeInstanceFactory {
     }
 }
 
+fn instance_workers(config: &TomlConfig) -> u32 {
+    // An explicit count keeps the established per-instance minimum. For
+    // automatic sizing respect CPU affinity and container CPU quotas.
+    config.get_flags_patch().multi_thread_count.map_or_else(
+        || std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+        |count| count.max(2),
+    )
+}
+
 impl InstanceFactory for NativeInstanceFactory {
     type Instance = NativeCoreInstance;
     type CreateContext = ();
@@ -169,10 +178,16 @@ impl InstanceFactory for NativeInstanceFactory {
         } else if let Some(executor) = &self.shared_executor {
             Some(executor.clone())
         } else {
-            let flags = config.get_flags();
+            let multi_thread = config.get_flags().multi_thread;
+            let workers = if multi_thread {
+                instance_workers(&config)
+            } else {
+                1
+            };
+            tracing::info!(target: "CORE", workers, multi_thread, "starting network workers");
             Some(Arc::new(NativeInstanceExecutor::new(
-                flags.multi_thread,
-                flags.multi_thread_count.max(2),
+                multi_thread,
+                workers,
             )?))
         };
         let runtime_handle = executor
@@ -231,6 +246,18 @@ mod tests {
         config.set_stun_servers_v6(Some(Vec::new()));
         config.set_tcp_stun_servers(Some(Vec::new()));
         config
+    }
+
+    #[test]
+    fn instance_workers_detects_cpus_and_preserves_explicit_count() {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        assert_eq!(instance_workers(&TomlConfig::default()), cpus);
+        for count in [1, 2, 4, 7] {
+            let config =
+                TomlConfig::new_from_str(&format!("[flags]\nmulti_thread_count = {count}"))
+                    .unwrap();
+            assert_eq!(instance_workers(&config), count.max(2));
+        }
     }
 
     #[tokio::test]

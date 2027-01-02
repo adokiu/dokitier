@@ -1883,6 +1883,31 @@ impl PeerManagerCore {
             .await
     }
 
+    pub(crate) async fn send_ip_burst(
+        &self,
+        packets: impl Iterator<Item = (ZCPacket, IpAddr, bool)>,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        let router = &self.outbound_packet_router;
+        let mut ready = Vec::with_capacity(packets.size_hint().1.unwrap_or(0).min(32));
+        for (packet, ip, local) in packets {
+            match router.prepare_ip(packet, ip, local).await {
+                Ok(Some(item)) => ready.push(item),
+                Ok(None) => {}
+                Err(err) => tracing::debug!(?err, "IP routing failed"),
+            }
+        }
+        if !router.is_secure_mode_enabled {
+            packet_crypto::process(&mut ready, runtime, &router.encryptor, PreparedIp::encrypt)
+                .await;
+        }
+        for item in ready {
+            if let Err(err) = router.deliver_ip(item).await {
+                tracing::debug!(?err, "IP delivery failed");
+            }
+        }
+    }
+
     pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
         self.outbound_packet_router
             .check_allow_kcp_to_dst(dst_ip)
@@ -2574,6 +2599,34 @@ pub(crate) async fn try_compress_and_encrypt(
     Ok(())
 }
 
+mod packet_crypto;
+
+struct PreparedIp {
+    msg: ZCPacket,
+    packet_policy: PeerPacketPolicy,
+    destination: IpDestination,
+}
+
+impl PreparedIp {
+    fn encrypt(cipher: &dyn Encryptor, item: &mut Self) -> Result<(), crate::tunnel::encrypt::Error> {
+        // A filter-directed packet has already completed its own processing.
+        if matches!(item.destination, IpDestination::Routed { .. }) {
+            cipher.encrypt(&mut item.msg)?;
+        }
+        Ok(())
+    }
+}
+
+enum IpDestination {
+    Filter(PeerId),
+    Routed {
+        dst_peers: Vec<PeerId>,
+        ip_addr: IpAddr,
+        is_exit_node: bool,
+        not_send_to_self: bool,
+    },
+}
+
 struct PeerOutboundPacketRouterCounters {
     self_tx_packets: CounterHandle,
     self_tx_bytes: CounterHandle,
@@ -2930,10 +2983,25 @@ impl PeerOutboundPacketRouter {
 
     pub async fn send_msg_by_ip(
         &self,
+        msg: ZCPacket,
+        ip_addr: IpAddr,
+        not_send_to_self: bool,
+    ) -> Result<(), Error> {
+        let Some(mut item) = self.prepare_ip(msg, ip_addr, not_send_to_self).await? else {
+            return Ok(());
+        };
+        if !self.is_secure_mode_enabled {
+            PreparedIp::encrypt(self.encryptor.as_ref(), &mut item).context("encrypt failed")?;
+        }
+        self.deliver_ip(item).await
+    }
+
+    async fn prepare_ip(
+        &self,
         mut msg: ZCPacket,
         mut ip_addr: IpAddr,
         not_send_to_self: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<PreparedIp>, Error> {
         tracing::trace!(
             "do send_msg in peer manager, msg: {:?}, ip_addr: {}",
             msg,
@@ -2946,7 +3014,7 @@ impl PeerOutboundPacketRouter {
         msg.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Data as u8);
         let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
         if !self.run_nic_packet_process_pipeline(&mut msg).await {
-            return Ok(());
+            return Ok(None);
         }
 
         if filters_registered
@@ -2966,18 +3034,11 @@ impl PeerOutboundPacketRouter {
         let packet_policy = self.context.packet_policy();
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
         if cur_to_peer_id != 0 {
-            self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
-            return send_msg_internal(
-                self.peers.as_ref(),
-                &self.foreign_network_client,
-                &self.relay_peer_map,
-                Some(&self.traffic_metrics),
+            return Ok(Some(PreparedIp {
                 msg,
-                cur_to_peer_id,
                 packet_policy,
-                None,
-            )
-            .await;
+                destination: IpDestination::Filter(cur_to_peer_id),
+            }));
         }
 
         let (dst_peers, is_exit_node) = match ip_addr {
@@ -2995,7 +3056,7 @@ impl PeerOutboundPacketRouter {
                     "tun packet unroutable: no peer id for ip"
                 );
             }
-            return Ok(());
+            return Ok(None);
         }
 
         if is_exit_node && diag_sample() {
@@ -3014,13 +3075,52 @@ impl PeerOutboundPacketRouter {
         self.relay_peer_map
             .ip_hops
             .prepare(&mut msg, packet_policy.packet_ttl);
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
+        if !matches!(self.data_compress_algo, CompressorAlgo::None) {
+            DefaultCompressor::new()
+                .compress(&mut msg, self.data_compress_algo)
+                .await
+                .context("compress failed")?;
+        }
+        Ok(Some(PreparedIp {
+            msg,
+            packet_policy,
+            destination: IpDestination::Routed {
+                dst_peers,
+                ip_addr,
+                is_exit_node,
+                not_send_to_self,
+            },
+        }))
+    }
+
+    async fn deliver_ip(&self, item: PreparedIp) -> Result<(), Error> {
+        let PreparedIp {
+            mut msg,
+            packet_policy,
+            destination,
+        } = item;
+        let (dst_peers, ip_addr, is_exit_node, not_send_to_self) = match destination {
+            IpDestination::Routed {
+                dst_peers,
+                ip_addr,
+                is_exit_node,
+                not_send_to_self,
+            } => (dst_peers, ip_addr, is_exit_node, not_send_to_self),
+            IpDestination::Filter(cur_to_peer_id) => {
+                self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
+                return send_msg_internal(
+                    self.peers.as_ref(),
+                    &self.foreign_network_client,
+                    &self.relay_peer_map,
+                    Some(&self.traffic_metrics),
+                    msg,
+                    cur_to_peer_id,
+                    packet_policy,
+                    None,
+                )
+                .await;
+            }
+        };
 
         self.counters
             .compress_tx_bytes_after
@@ -3212,7 +3312,37 @@ impl PeerPacketRouter {
         // each peer pair. recv_many participates in Tokio's cooperative budget.
         const ROUTER_BATCH: usize = 32;
         let mut batch = Vec::with_capacity(ROUTER_BATCH);
+        let runtime = tokio::runtime::Handle::current();
+        let mut local = Vec::new();
         while self.packet_recv.0.recv_many(&mut batch, ROUTER_BATCH).await != 0 {
+            // Only independent, locally addressed encrypted data may be opened
+            // ahead of routing. Control, relayed, TTL-tagged and replay-checked
+            // session packets always retain their original processing order.
+            if !self.secure_mode_enabled
+                && packet_crypto::can_split(batch.len(), &runtime)
+                && batch
+                    .iter()
+                    .all(|env| packet_crypto::local_data(&env.packet, self.my_peer_id))
+            {
+                local.extend(batch.drain(..).map(|env| (env.packet.buf_len(), env)));
+                packet_crypto::process(
+                    &mut local,
+                    &runtime,
+                    &self.encryptor,
+                    |cipher, (_, env)| cipher.decrypt(&mut env.packet),
+                )
+                .await;
+                for (wire_len, env) in local.drain(..) {
+                    self.handle_packet(
+                        env.packet,
+                        self.context.disable_relay_data(),
+                        env.ingress,
+                        Some(wire_len),
+                    )
+                    .await;
+                }
+                continue;
+            }
             for envelope in batch.drain(..) {
                 let (ret, ingress) = envelope.into_parts();
                 let Some(header) = ret.peer_manager_header() else {
@@ -3240,7 +3370,8 @@ impl PeerPacketRouter {
                 } else {
                     ret
                 };
-                self.handle_packet(ret, disable_relay_data, ingress).await;
+                self.handle_packet(ret, disable_relay_data, ingress, None)
+                    .await;
             }
         }
         panic!("done_peer_recv");
@@ -3290,8 +3421,9 @@ impl PeerPacketRouter {
         mut ret: ZCPacket,
         disable_relay_data: bool,
         ingress: PeerPacketIngress,
+        decrypted_wire_len: Option<usize>,
     ) {
-        let buf_len = ret.buf_len();
+        let buf_len = decrypted_wire_len.unwrap_or_else(|| ret.buf_len());
         let destination_is_attached = disable_relay_data
             && !ingress.is_attached()
             && ret.peer_manager_header().is_some_and(|header| {
@@ -3469,7 +3601,9 @@ impl PeerPacketRouter {
                 ip_hops::strip_token(&mut ret);
             }
             if !self.secure_mode_enabled {
-                if let Err(e) = self.encryptor.decrypt(&mut ret) {
+                if decrypted_wire_len.is_none()
+                    && let Err(e) = self.encryptor.decrypt(&mut ret)
+                {
                     tracing::error!(?e, "decrypt failed");
                     return;
                 }
@@ -3494,8 +3628,9 @@ impl PeerPacketRouter {
                 .await;
             self.counters.compress_rx_bytes_before.add(buf_len as u64);
 
-            let compressor = DefaultCompressor {};
-            if let Err(e) = compressor.decompress(&mut ret).await {
+            if ret.peer_manager_header().is_some_and(|h| h.is_compressed())
+                && let Err(e) = DefaultCompressor::new().decompress(&mut ret).await
+            {
                 tracing::error!(?e, "decompress failed");
                 return;
             }
@@ -4467,7 +4602,7 @@ mod tests {
     }
 
     #[cfg(feature = "aes-gcm")]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn ip_hops_across_two_shared_key_relays() {
         check_ip_hops(false).await;
     }
@@ -4527,6 +4662,45 @@ mod tests {
         .await
         .expect("chain did not converge");
 
+        if !secure {
+            // Verify an ordered bulk burst followed by a small packet on
+            // the same route, including the two encrypted relay hops.
+            let dst = IpAddr::V4(v4(4));
+            let packet = |n: u8| {
+                let size = if n == 32 { 64u16 } else { 1300 };
+                let mut data = vec![0; size as usize];
+                data[0] = 0x45;
+                data[2..4].copy_from_slice(&size.to_be_bytes());
+                data[8] = 64;
+                data[9] = 17;
+                data[12..16].copy_from_slice(&v4(1).octets());
+                data[20..24].copy_from_slice(&[0x12, 0x34, 0x12, 0x35]);
+                data[24..26].copy_from_slice(&(size - 20).to_be_bytes());
+                data[28] = n;
+                set_packet_destination(&mut data, dst);
+                ZCPacket::new_with_payload(&data)
+            };
+            peers[0]
+                .send_ip_burst(
+                    (0..32).map(|n| (packet(n), dst, true)),
+                    &tokio::runtime::Handle::current(),
+                )
+                .await;
+            peers[0]
+                .send_msg_by_ip(packet(32), dst, true)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(6), async {
+                for n in 0..=32 {
+                    let received = receivers[3].recv().await.unwrap();
+                    assert_eq!(received.payload()[28], n);
+                    assert_eq!(received.payload()[8], 62);
+                }
+            })
+            .await
+            .expect("missing packet after parallel encryption");
+        }
+
         for ipv6 in [false, true] {
             for ttl in [1u8, 2, 3, 64] {
                 let mut packet = if ipv6 { vec![0u8; 48] } else { vec![0u8; 28] };
@@ -4553,7 +4727,10 @@ mod tests {
                 } else {
                     [0x12, 0x34, 0x82, ttl, 0, 8, 0, 0]
                 };
-                packet.last_chunk_mut::<8>().unwrap().copy_from_slice(&probe);
+                packet
+                    .last_chunk_mut::<8>()
+                    .unwrap()
+                    .copy_from_slice(&probe);
                 set_packet_destination(&mut packet, dst);
                 peers[0]
                     .send_msg_by_ip(ZCPacket::new_with_payload(&packet), dst, false)
