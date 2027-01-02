@@ -18,6 +18,7 @@ pub mod link_policy;
 pub mod transport_metrics;
 pub(crate) mod route;
 pub use route::RouteCostMode;
+pub use route::peer_ospf_route::exchange::set_route_state_dir;
 pub(crate) mod traffic_metrics;
 mod util;
 pub(crate) mod whitelist;

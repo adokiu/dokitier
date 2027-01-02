@@ -125,23 +125,21 @@ fn peer_metrics_map() -> &'static RwLock<HashMap<PeerId, PeerMetrics>> {
 // (decentralized peer-center replacement for cost inputs).
 // ---------------------------------------------------------------------------
 
-const DIRECT_CONN_METRICS_TTL_MS: u64 = 60_000;
+// One sample per connection, scoped to its local node. A slower or idle
+// parallel tunnel must not replace the pinned data tunnel on every Pong.
+type ProbeKey = (PeerId, PeerId, uuid::Uuid);
+type ProbeSample = (bool, u32, u32, std::time::Instant);
+static DIRECT_CONN_METRICS: OnceLock<DashMap<ProbeKey, ProbeSample>> = OnceLock::new();
 
-static DIRECT_CONN_METRICS: OnceLock<DashMap<PeerId, (i32, u32, u64)>> = OnceLock::new();
-
-fn direct_conn_metrics_map() -> &'static DashMap<PeerId, (i32, u32, u64)> {
+pub(super) fn set_conn_metric(key: ProbeKey, selected: bool, us: u32, loss: u32) {
     DIRECT_CONN_METRICS.get_or_init(DashMap::new)
+        .insert(key, (selected, us, loss, std::time::Instant::now()));
 }
 
-/// Conn layer: publish the measured (latency_ms, loss_perm) of a DIRECT link.
-/// Cheap: one sharded-map write per ping interval (~seconds), never on the
-/// data path.
-pub fn set_conn_metric(peer: PeerId, latency_ms: i32, loss_perm: u32) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    direct_conn_metrics_map().insert(peer, (latency_ms, loss_perm, now));
+pub(super) fn remove_conn_metric(key: ProbeKey) {
+    if let Some(metrics) = DIRECT_CONN_METRICS.get() {
+        metrics.remove(&key);
+    }
 }
 
 /// Per-peer count of data packets dropped because the per-connection queue was
@@ -167,23 +165,20 @@ pub fn take_tx_congestion(peer: PeerId) -> u64 {
         .unwrap_or(0)
 }
 
-/// Snapshot of fresh (<=60s) direct-link metrics keyed by the neighbor peer.
-pub fn direct_conn_metrics() -> std::collections::BTreeMap<PeerId, (i32, u32)> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    direct_conn_metrics_map()
-        .iter()
-        .filter(|entry| {
-            let (_, _, ts) = *entry.value();
-            now.saturating_sub(ts) <= DIRECT_CONN_METRICS_TTL_MS
-        })
-        .map(|entry| {
-            let (latency, loss, _) = *entry.value();
-            (*entry.key(), (latency, loss))
-        })
-        .collect()
+pub(super) fn direct_conn_metrics(owner: PeerId) -> std::collections::BTreeMap<PeerId, (u32, u32)> {
+    let mut best = std::collections::BTreeMap::new();
+    if let Some(metrics) = DIRECT_CONN_METRICS.get() {
+        for sample in metrics.iter() {
+            let (local, peer, _) = *sample.key();
+            let (selected, us, loss, seen) = *sample.value();
+            if owner == local && seen.elapsed() < std::time::Duration::from_secs(10) {
+                let candidate = (!selected, us, loss);
+                let current = best.entry(peer).or_insert(candidate);
+                *current = (*current).min(candidate);
+            }
+        }
+    }
+    best.into_iter().map(|(id, (_, us, loss))| (id, (us, loss))).collect()
 }
 
 /// Publish measured transport metrics for a peer. Bumps the policy generation
@@ -298,8 +293,7 @@ fn link_for(src: PeerId, dst: PeerId) -> Option<LinkPolicy> {
 
 /// Cost formula (directional):
 /// `latency*w_lat + loss_term*w_loss + (ref_bw/bandwidth)*w_bw
-///  + utilization*w_util + w_hop`, where the loss term is `-ln(1-p)` so
-/// independent losses combine multiplicatively across hops.
+///  + utilization*w_util + w_hop`, with loss in percentage points.
 pub fn calculate_cost(src: PeerId, dst: PeerId, latency_ms: i32, loss_pct: f32) -> i32 {
     calculate_cost_ext(src, dst, latency_ms, loss_pct, None, None)
 }
@@ -339,7 +333,10 @@ pub fn calculate_cost_ext(
     });
     let global = routing_weights();
     let weight = protocol_loss_weight(&global, proto);
-    cost_with(&global, link.as_ref(), node_bw, weight, utilization, latency_ms, effective_loss, true)
+    cost_with(
+        &global, link.as_ref(), node_bw, weight, utilization,
+        f64::from(latency_ms), effective_loss, true,
+    ).max(1.) as i32
 }
 
 fn cost_with(
@@ -348,10 +345,10 @@ fn cost_with(
     node_bw: Option<f64>,
     protocol_loss_weight: f64,
     utilization: Option<f64>,
-    latency_ms: i32,
+    latency_ms: f64,
     loss_pct: f32,
     include_bandwidth: bool,
-) -> i32 {
+) -> f64 {
     let w_lat = link
         .and_then(|l| l.latency_weight)
         .unwrap_or(global.latency_weight);
@@ -371,28 +368,26 @@ fn cost_with(
 
     if global.min_bandwidth_mbps > 0.0 && bandwidth < global.min_bandwidth_mbps {
         // hard prune: keep below AVOID_RELAY_COST semantics but very expensive
-        return i32::MAX - 3;
+        return f64::from(i32::MAX - 3);
     }
 
-    let loss_fraction = (loss_pct as f64 / 100.0).clamp(0.0, 0.999);
     // Loss is scored in percent points scaled by `loss_gain`: with the default
     // gain of 1.0 a 5 % loss adds 5 × loss_weight to the cost, which is the
     // documented behaviour (and what the console exposes). The previous
     // -ln(1-loss) form with gain 1.0 made 5 % loss worth 0.05 cost units, i.e.
     // effectively ignored loss when picking a path.
     let loss_term = (loss_pct as f64) * global.loss_gain.max(0.0);
-    let _ = loss_fraction;
     let utilization_term = global.utilization_weight.max(0.0)
         * utilization.unwrap_or(0.0).clamp(0.0, 1.0).powi(2);
 
-    let mut cost = latency_ms as f64 * w_lat
+    let mut cost = latency_ms * w_lat
         + loss_term * w_loss
         + utilization_term
         + global.hop_weight.max(0.0);
     if include_bandwidth {
         cost += (ref_bw / bandwidth) * w_bw;
     }
-    (cost.clamp(1.0, (i32::MAX - 4) as f64)) as i32
+    cost.clamp(0.001, (i32::MAX - 4) as f64)
 }
 
 /// Effective capacity of the link src->dst in Mbps. Precedence: per-link
@@ -423,10 +418,10 @@ pub fn link_capacity_mbps(src: PeerId, dst: PeerId) -> f64 {
 /// adds the bandwidth penalty once per path based on the bottleneck capacity.
 /// `utilization` is the fraction of the link capacity consumed by OTHER
 /// traffic (never the flow being routed — that would oscillate).
-pub fn link_base_cost(
+pub(crate) fn link_base_cost_milli(
     src: PeerId,
     dst: PeerId,
-    latency_ms: i32,
+    latency_us: i64,
     loss_pct: f32,
     utilization: Option<f64>,
 ) -> i32 {
@@ -438,16 +433,16 @@ pub fn link_base_cost(
     // Loss and protocol come only from the flooded link metric (deterministic
     // across nodes). The local probe counters used to raise this node's loss
     // reading above everyone else's, which desynchronized the SPF trees.
-    cost_with(
+    (1000. * cost_with(
         &global,
         link.as_ref(),
         None,
         1.0,
         utilization,
-        latency_ms,
+        latency_us as f64 / 1000.,
         loss_pct,
         false,
-    )
+    )).round() as i32
 }
 
 // ---------------------------------------------------------------------------
@@ -496,6 +491,11 @@ pub fn add_link_dst_bytes(link_peer: PeerId, dst_peer: PeerId, bytes: u64) {
         .entry(key)
         .or_insert_with(|| AtomicU64::new(0))
         .fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Read the existing forwarding counter without resampling or resetting it.
+pub(crate) fn forwarded_bytes(hop: PeerId, dst: PeerId) -> u64 {
+    link_dst_bytes().get(&(hop, dst)).map_or(0, |n| n.load(Ordering::Relaxed))
 }
 
 /// Sampler: convert byte counters into Mbps rates since the previous call.
@@ -620,6 +620,26 @@ mod tests {
         );
         set_links(map);
         assert_eq!(calculate_cost(1, 2, 20, 5.0), i32::MAX);
+    }
+
+    #[test]
+    fn pinned_tunnel_wins_and_measurements_are_scoped_to_the_local_node() {
+        let owner = 251_001;
+        let other = 251_002;
+        let dst = 251_003;
+        let a = (owner, dst, uuid::Uuid::new_v4());
+        let b = (owner, dst, uuid::Uuid::new_v4());
+        let c = (other, dst, uuid::Uuid::new_v4());
+        set_conn_metric(a, true, 431, 1);
+        set_conn_metric(b, false, 230, 0);
+        set_conn_metric(c, true, 75, 3);
+        assert_eq!(direct_conn_metrics(owner)[&dst], (431, 1));
+        assert_eq!(direct_conn_metrics(other)[&dst], (75, 3));
+        remove_conn_metric(a);
+        assert_eq!(direct_conn_metrics(owner)[&dst], (230, 0));
+        remove_conn_metric(b);
+        remove_conn_metric(c);
+        assert!(!direct_conn_metrics(owner).contains_key(&dst));
     }
 
     #[test]

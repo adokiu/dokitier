@@ -85,7 +85,7 @@
       <div v-if="viewMode === 'detail' && routeMode" class="route-panel">
         <div class="route-title">
           <template v-if="routePath.length">
-            路由路径 ({{ routePath.length - 1 }} 跳 / {{ routeLatency != null ? routeLatency.toFixed(2) + ' ms' : '-' }})
+            路由路径 ({{ routePath.length - 1 }} 跳 / 估算 RTT {{ formatRtt(routeLatency) }})
           </template>
           <template v-else-if="routeEnd != null">{{ routePending ? '正在查询路径…' : '暂无完整路由上报' }}</template>
           <template v-else>{{ routeStart == null ? '点击起点节点' : '点击终点节点' }}</template>
@@ -117,7 +117,7 @@
             <span class="neighbor-name">{{ nb.hostname }}</span>
             <span class="neighbor-ip mono">{{ nb.ipv4 || nb.id }}</span>
             <v-spacer />
-            <span class="neighbor-meta">{{ nb.latency != null ? nb.latency.toFixed(2) + ' ms' : '-' }} / {{ bps(nb.bw) }}</span>
+            <span class="neighbor-meta">{{ formatRtt(nb.latency) }} / {{ bps(nb.bw) }}</span>
           </div>
           <div v-for="t in uniqueTunnels(nb.tunnels)" :key="t.id" class="tunnel-row tunnel-row--nested">
             <div class="tunnel-row__top">
@@ -129,12 +129,12 @@
               <span class="tunnel-row__addr">{{ tunnelPath(t) }}</span>
             </div>
             <div class="tunnel-row__stats">
-              <span>延迟 {{ t.latency_ms != null ? Number(t.latency_ms).toFixed(2) + ' ms' : '-' }}</span>
+              <span>探测 RTT {{ formatRtt(t.latency_ms) }}</span>
               <span>Ping 丢包 {{ t.loss_pct != null ? Number(t.loss_pct).toFixed(2) + ' %' : '-' }}</span>
               <span>传输丢包 {{ t.transport_loss_pct != null ? Number(t.transport_loss_pct).toFixed(2) + ' %' : '-' }}</span>
               <span>容量 {{ t.capacity_mbps ? Number(t.capacity_mbps).toFixed(0) + ' Mbps' : '未测量' }}</span>
               <span>利用率 {{ t.utilization != null ? (Number(t.utilization) * 100).toFixed(1) + ' %' : '-' }}</span>
-              <span v-if="t.transport_rtt_us">TRTT {{ (t.transport_rtt_us / 1000).toFixed(2) }} ms</span>
+              <span v-if="t.transport_rtt_us">TRTT {{ formatRtt(t.transport_rtt_us / 1000) }}</span>
               <span>带宽 {{ bps((t.rx_bps || 0) + (t.tx_bps || 0)) }}</span>
             </div>
           </div>
@@ -143,7 +143,7 @@
 
       <template v-else-if="selected">
         <v-row class="mb-2">
-          <v-col cols="6"><div class="stat-label">延迟</div><div class="stat-value" style="font-size:20px">{{ selected.latency != null ? selected.latency.toFixed(2) + ' ms' : '-' }}</div></v-col>
+          <v-col cols="6"><div class="stat-label">延迟</div><div class="stat-value" style="font-size:20px">{{ formatRtt(selected.latency) }}</div></v-col>
           <v-col cols="6"><div class="stat-label">丢包</div><div class="stat-value" style="font-size:20px">{{ selected.loss != null ? selected.loss.toFixed(2) + ' %' : '-' }}</div></v-col>
           <v-col cols="6"><div class="stat-label">接收</div><div class="stat-value" style="font-size:20px">{{ bps(selected.rx) }}</div></v-col>
           <v-col cols="6"><div class="stat-label">发送</div><div class="stat-value" style="font-size:20px">{{ bps(selected.tx) }}</div></v-col>
@@ -176,12 +176,12 @@
             <span class="tunnel-row__addr">{{ tunnelPath(t) }}</span>
           </div>
           <div class="tunnel-row__stats">
-            <span>延迟 {{ t.latency_ms != null ? Number(t.latency_ms).toFixed(2) + ' ms' : '-' }}</span>
+            <span>探测 RTT {{ formatRtt(t.latency_ms) }}</span>
             <span>Ping 丢包 {{ t.loss_pct != null ? Number(t.loss_pct).toFixed(2) + ' %' : '-' }}</span>
             <span>传输丢包 {{ t.transport_loss_pct != null ? Number(t.transport_loss_pct).toFixed(2) + ' %' : '-' }}</span>
             <span>容量 {{ t.capacity_mbps ? Number(t.capacity_mbps).toFixed(0) + ' Mbps' : '未测量' }}</span>
             <span>利用率 {{ t.utilization != null ? (Number(t.utilization) * 100).toFixed(1) + ' %' : '-' }}</span>
-            <span v-if="t.transport_rtt_us">TRTT {{ (t.transport_rtt_us / 1000).toFixed(2) }} ms</span>
+            <span v-if="t.transport_rtt_us">TRTT {{ formatRtt(t.transport_rtt_us / 1000) }}</span>
             <span>带宽 {{ bps((t.rx_bps || 0) + (t.tx_bps || 0)) }}</span>
           </div>
         </div>
@@ -224,6 +224,7 @@
 </template>
 
 <script setup>
+import { formatRtt } from '@/utils/rtt'
 import { useI18n } from 'vue-i18n'
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -1826,7 +1827,7 @@ function buildGroupLevelOption() {
     const labelPoint = bezierPoint(p0, c1, c2, p1, labelT)
     const active = rec.traffic >= 102400
     const lat = rec.latencies.length ? rec.latencies.reduce((a, b) => a + b, 0) / rec.latencies.length : null
-    const label = bps(rec.traffic) + (lat != null ? ' · ' + lat.toFixed(0) + ' ms' : '')
+    const label = bps(rec.traffic) + (lat != null ? ' · ' + formatRtt(lat) : '')
     return {
       p0, p1, c1, c2,
       width: 2 + Math.min(10, Math.max(0, Math.log10(Math.max(10, rec.traffic)) - 4) * 3),
@@ -3008,11 +3009,11 @@ function onMatrixCell(cell, ev) {
   const rows = cell.metric === 'loss'
     ? [
         { label: '丢包', value: pr.loss != null ? Number(pr.loss).toFixed(2) + ' %' : '-' },
-        { label: '延迟', value: pr.latency != null ? Number(pr.latency).toFixed(2) + ' ms' : '-' },
+        { label: '延迟', value: formatRtt(pr.latency) },
         { label: '带宽', value: bps(pr.traffic) },
       ]
     : [
-        { label: '延迟', value: pr.latency != null ? Number(pr.latency).toFixed(2) + ' ms' : '-' },
+        { label: '延迟', value: formatRtt(pr.latency) },
         { label: '丢包', value: pr.loss != null ? Number(pr.loss).toFixed(2) + ' %' : '-' },
         { label: '带宽', value: bps(pr.traffic) },
       ]
@@ -3107,7 +3108,7 @@ function matrixHoverAt(x, y) {
     y: rect.top + y,
     title: shortName(a) + ' ↔ ' + shortName(b),
     rows: [
-      { label: '延迟', value: lat != null ? Number(lat).toFixed(2) + ' ms' : '-' },
+      { label: '延迟', value: formatRtt(lat) },
       { label: '丢包', value: m.loss_pct != null ? Number(m.loss_pct).toFixed(2) + ' %' : '-' },
       { label: '带宽', value: bps((m.rx_bps || 0) + (m.tx_bps || 0)) },
     ],
@@ -3204,7 +3205,7 @@ function renderHistory() {
         const item = historyPoints.value[p.dataIndex]
         if (!item) return ''
         const time = new Date(item.ts * 1000).toLocaleString()
-        const lat = item.latency_ms != null ? Number(item.latency_ms).toFixed(2) + ' ms' : '-'
+        const lat = formatRtt(item.latency_ms)
         const loss = item.loss_pct != null ? Number(item.loss_pct).toFixed(2) + ' %' : '-'
         return `<div style="font-weight:600;margin-bottom:5px">${time}</div><div>延迟&nbsp;&nbsp;${lat}</div><div>丢包&nbsp;&nbsp;${loss}</div>`
       },
@@ -3253,7 +3254,7 @@ function updateHistHover(clientX, clientY) {
     y: rect.top + y,
     title: new Date(best.ts * 1000).toLocaleString(),
     rows: [
-      { label: '延迟', value: best.latency_ms != null ? `${Number(best.latency_ms).toFixed(2)} ms` : '-' },
+      { label: '延迟', value: formatRtt(best.latency_ms) },
       { label: '丢包', value: best.loss_pct != null ? `${Number(best.loss_pct).toFixed(2)} %` : '-' },
     ],
   }
@@ -3428,7 +3429,7 @@ function showHoverAt(x, y) {
     y: rect.top + y,
     title: `${nodeName(best.a)} ↔ ${nodeName(best.b)}`,
     rows: [
-      { label: '延迟', value: best.latency != null ? `${best.latency.toFixed(2)} ms` : '-' },
+      { label: '延迟', value: formatRtt(best.latency) },
       { label: '丢包', value: best.loss != null ? `${best.loss.toFixed(2)} %` : '-' },
       {
         label: '容量',

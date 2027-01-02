@@ -1233,6 +1233,13 @@ async fn run_main(mut cli: Cli) -> anyhow::Result<()> {
         &["CORE", "dokitier_core::instance::manager", "dokitier_web"],
     )?;
 
+    if let Some(dir) = cli
+        .state_dir
+        .clone()
+        .or_else(|| crate::common::machine_id::default_machine_id_state_dir().ok())
+    {
+        dokitier_core::peers::set_route_state_dir(dir);
+    }
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),

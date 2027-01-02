@@ -76,6 +76,12 @@ pub trait RelayRouteTransport: Send + Sync {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error>;
+
+    async fn send_via_selected(
+        &self, msg: ZCPacket, dst: PeerId, policy: NextHopPolicy, _selected: Option<PeerId>,
+    ) -> Result<(), Error> {
+        self.send_msg_to_next_hop(msg, dst, policy).await
+    }
 }
 
 pub struct PeerMapRelayRouteTransport {
@@ -95,10 +101,25 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
-        let Some(next_hop) = self.peer_map.get_gateway_peer_id(dst_peer_id, policy).await else {
-            return Err(Error::RouteError(Some(format!(
-                "next hop not found in route for peer {dst_peer_id:?}"
-            ))));
+        self.send_via_selected(msg, dst_peer_id, policy, None).await
+    }
+
+    async fn send_via_selected(
+        &self, msg: ZCPacket, dst_peer_id: PeerId, policy: NextHopPolicy, selected: Option<PeerId>,
+    ) -> Result<(), Error> {
+        // Keep the validated gateway across encryption. Resolve again only
+        // for a queued packet or if the link disappeared during the send.
+        let live = |id: &PeerId| self.peer_map.has_peer(*id)
+            || self.foreign_network_client.as_ref().is_some_and(|client| client.has_next_hop(*id));
+        let next_hop = if let Some(hop) = selected.filter(live) {
+            hop
+        } else {
+            self.peer_map.get_gateway_peer_id(dst_peer_id, policy.clone()).await.filter(live)
+                .or_else(|| self.peer_map.alternate_hop(dst_peer_id, policy).filter(live))
+                .or_else(|| live(&dst_peer_id).then_some(dst_peer_id))
+                .ok_or_else(|| Error::RouteError(Some(format!(
+                    "next hop not found in route for peer {dst_peer_id:?}"
+                ))))?
         };
         // Per-(link, destination) traffic accounting for Smart-mode routing.
         // One sharded-map atomic add per relayed packet — no locks shared with
@@ -217,7 +238,7 @@ impl RelayPeerMap {
             .unwrap()
             .set_latency_first(matches!(&policy, NextHopPolicy::LeastCost));
         let pkt_len = pkt.buf_len() as u64;
-        self.send_via_next_hop(pkt, dst_peer_id, policy).await?;
+        self.send_via_next_hop(pkt, dst_peer_id, policy, None).await?;
         self.context
             .record_control_tx(&self.metric_network_name, pkt_len);
         Ok(())
@@ -228,6 +249,7 @@ impl RelayPeerMap {
         mut msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
+        selected: Option<PeerId>,
     ) -> Result<(), Error> {
         // This path also handles packets queued during a secure handshake.
         // Legacy destinations must never receive an extended data frame.
@@ -242,15 +264,25 @@ impl RelayPeerMap {
             super::ip_hops::append_token(&mut msg, token);
         }
         self.route_transport
-            .send_msg_to_next_hop(msg, dst_peer_id, policy)
+            .send_via_selected(msg, dst_peer_id, policy, selected)
             .await
     }
 
     pub async fn send_msg(
         self: &Arc<Self>,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        policy: NextHopPolicy,
+    ) -> Result<(), Error> {
+        self.send_msg_via(msg, dst_peer_id, policy, None).await
+    }
+
+    pub(crate) async fn send_msg_via(
+        self: &Arc<Self>,
         mut msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
+        selected: Option<PeerId>,
     ) -> Result<(), Error> {
         // Forwarded packets belong to the original sender's end-to-end session.
         // Do not establish another session or encrypt them at this hop.
@@ -258,7 +290,7 @@ impl RelayPeerMap {
             .peer_manager_header()
             .is_some_and(|hdr| hdr.from_peer_id.get() != self.my_peer_id)
         {
-            return self.send_via_next_hop(msg, dst_peer_id, policy).await;
+            return self.send_via_next_hop(msg, dst_peer_id, policy, selected).await;
         }
 
         let now = Instant::now();
@@ -281,7 +313,7 @@ impl RelayPeerMap {
             }
         }
 
-        self.send_via_next_hop(msg, dst_peer_id, policy).await
+        self.send_via_next_hop(msg, dst_peer_id, policy, selected).await
     }
 
     fn buffer_pending_packet(&self, dst_peer_id: PeerId, pkt: ZCPacket, policy: NextHopPolicy) {
@@ -312,7 +344,7 @@ impl RelayPeerMap {
             {
                 continue;
             }
-            let _ = self.send_via_next_hop(pkt, dst_peer_id, policy).await;
+            let _ = self.send_via_next_hop(pkt, dst_peer_id, policy, None).await;
         }
     }
 
@@ -939,7 +971,7 @@ mod tests {
         let original = packet.clone();
         packet.hop_token = Some(123);
         relay
-            .send_via_next_hop(packet, 3, NextHopPolicy::LeastHop)
+            .send_via_next_hop(packet, 3, NextHopPolicy::LeastHop, None)
             .await
             .unwrap();
         let sent = transport.packets.lock().unwrap().pop().unwrap().0;

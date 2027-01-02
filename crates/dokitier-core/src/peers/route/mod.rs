@@ -144,6 +144,12 @@ pub trait Route {
         self.get_next_hop(peer_id).await
     }
 
+    /// Precomputed loop-free fallback when the primary is the ingress or
+    /// has disappeared from the live peer map before withdrawal publication.
+    fn alternate_hop(&self, _dst: PeerId, _policy: NextHopPolicy) -> Option<PeerId> {
+        None
+    }
+
     async fn list_routes(&self) -> Vec<CoreRoute>;
 
     // TODO: rewrite route management, remove this

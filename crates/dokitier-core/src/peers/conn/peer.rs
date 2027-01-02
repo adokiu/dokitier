@@ -125,6 +125,7 @@ impl Peer {
                                         .as_ref()
                                         .is_some_and(|cached| Arc::ptr_eq(cached, conn))
                                     {
+                                        conn.selected.store(false, Ordering::Relaxed);
                                         default_conn_copy.store(None);
                                     }
                                 }
@@ -269,7 +270,10 @@ impl Peer {
             .map(|conn| conn.value().clone());
 
         if let Some(conn) = selected.as_ref() {
-            self.default_conn.store(Some(conn.clone()));
+            if let Some(old) = self.default_conn.swap(Some(conn.clone())) {
+                old.selected.store(false, Ordering::Relaxed);
+            }
+            conn.selected.store(true, Ordering::Relaxed);
         }
         selected
     }

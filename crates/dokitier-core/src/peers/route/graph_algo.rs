@@ -68,7 +68,7 @@ pub fn dijkstra_peer_edges<P: Copy + Eq + std::hash::Hash + Ord>(
     edges: &[(P, P, i64)],
     src: P,
 ) -> std::collections::HashMap<P, (i64, Option<P>, usize)> {
-    dijkstra_peer_edges_with_paths(edges, src)
+    search(edges, src, false)
         .into_iter()
         .map(|(peer, (d, f, h, _))| (peer, (d, f, h)))
         .collect()
@@ -82,8 +82,16 @@ pub fn dijkstra_peer_edges_with_paths<P: Copy + Eq + std::hash::Hash + Ord>(
     edges: &[(P, P, i64)],
     src: P,
 ) -> std::collections::HashMap<P, (i64, Option<P>, usize, Vec<P>)> {
-    use std::collections::{BinaryHeap, HashMap};
+    search(edges, src, true)
+}
+
+fn search<P: Copy + Eq + std::hash::Hash + Ord>(
+    edges: &[(P, P, i64)],
+    src: P,
+    paths: bool,
+) -> HashMap<P, (i64, Option<P>, usize, Vec<P>)> {
     use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
 
     const INF: i64 = i64::MAX / 4;
     let mut adj: HashMap<P, Vec<(P, i64)>> = HashMap::new();
@@ -110,7 +118,9 @@ pub fn dijkstra_peer_edges_with_paths<P: Copy + Eq + std::hash::Hash + Ord>(
                 let inherited = if node == src { Some(next) } else { first[&node] };
                 first.insert(next, inherited);
                 hops.insert(next, hops[&node] + 1);
-                parent.insert(next, node);
+                if paths {
+                    parent.insert(next, node);
+                }
                 heap.push((Reverse(nd), next));
             }
         }
@@ -121,6 +131,9 @@ pub fn dijkstra_peer_edges_with_paths<P: Copy + Eq + std::hash::Hash + Ord>(
             let f = first.get(&peer).copied().flatten();
             let h = hops.get(&peer).copied().unwrap_or(0);
             // Reconstruct the path by walking parents back to the source.
+            if !paths {
+                return (peer, (d, f, h, Vec::new()));
+            }
             let mut path = vec![peer];
             let mut cur = peer;
             while cur != src {

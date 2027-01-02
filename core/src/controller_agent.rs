@@ -489,11 +489,13 @@ async fn snapshot(manager: &NativeInstanceManager, public_ipv4: Option<&str>, pu
         let mut topo_edges = Vec::new();
         for peer in instance.peer_snapshots().await {
             if peer.conns.is_empty() { continue; }
+            let selected = peer.default_conn_id.map(|id| id.to_string());
             let metrics = dokitier_core::peers::link_policy::peer_metrics(peer.peer_id);
             let tunnels: Vec<serde_json::Value> = peer.conns.iter().map(|conn| {
                 let stats = conn.stats.clone().unwrap_or_default();
                 json!({
                     "conn_id": conn.conn_id,
+                    "selected": selected.as_deref() == Some(conn.conn_id.as_str()),
                     "type": conn.tunnel.as_ref().map(|t| t.tunnel_type.clone()).unwrap_or_default(),
                     "remote_addr": conn.tunnel.as_ref().and_then(|t| t.remote_addr.as_ref()).map(|u| u.to_string()),
                     "local_addr": conn.tunnel.as_ref().and_then(|t| t.local_addr.as_ref()).map(|u| u.to_string()),
@@ -528,6 +530,7 @@ async fn snapshot(manager: &NativeInstanceManager, public_ipv4: Option<&str>, pu
             "p2p_group": identity.p2p_group,
             "ipv4": node.ipv4_addr.map(|x| x.to_string()),
             "ipv6": node.ipv6_addr.map(|x| x.to_string()),
+            "route_sync": instance.peer_manager().route_sync_health(),
             "topology": {"nodes": topo_nodes, "edges": topo_edges},
         }));
     }
@@ -603,6 +606,7 @@ async fn metrics(
             if peer.conns.is_empty() {
                 continue;
             }
+            let selected = peer.default_conn_id.map(|id| id.to_string());
             let tunnels: Vec<Value> = peer
                 .conns
                 .iter()
@@ -614,6 +618,7 @@ async fn metrics(
                         stats.rx_bytes,
                         stats.tx_bytes,
                         conn.conn_id,
+                        selected.as_deref() == Some(conn.conn_id.as_str()),
                     ])
                 })
                 .collect();
@@ -622,6 +627,7 @@ async fn metrics(
         instances.push(json!({
             "peer_id": me,
             "network_name": identity.network_name,
+            "route_sync": instance.peer_manager().route_sync_health(),
             "edges": edges,
         }));
     }

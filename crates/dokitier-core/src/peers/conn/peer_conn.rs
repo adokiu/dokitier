@@ -353,6 +353,7 @@ pub struct PeerConn {
 
     latency_stats: Arc<WindowLatency>,
     pub(super) fast_ping: Arc<AtomicBool>,
+    pub(super) selected: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
     liveness: PeerConnLiveness,
@@ -454,7 +455,9 @@ impl PeerConn {
 
             ctrl_resp_sender: ctrl_sender,
 
-            latency_stats: Arc::new(WindowLatency::new(15)),
+            // Stats expose the latest actual Pong. Routing filters it separately.
+            latency_stats: Arc::new(WindowLatency::new(1)),
+            selected: Arc::new(AtomicBool::new(false)),
             fast_ping: Arc::new(AtomicBool::new(false)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
@@ -1456,6 +1459,8 @@ impl PeerConn {
             self.max_ping_interval(),
         );
         pingpong.fast_ping = self.fast_ping.clone();
+        pingpong.selected = self.selected.clone();
+        pingpong.conn_id = self.conn_id;
 
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;

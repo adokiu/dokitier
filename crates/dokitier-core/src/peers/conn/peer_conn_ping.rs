@@ -23,6 +23,52 @@ use crate::{
     },
 };
 
+#[derive(Default)]
+struct ProbeRtt {
+    srtt_us: f64,
+    variation_us: f64,
+    recent: [u32; 3],
+    samples: usize,
+}
+impl ProbeRtt {
+    fn observe(&mut self, us: u128) {
+        let us = us.clamp(1, u32::MAX as u128) as u32;
+        self.recent[self.samples % 3] = us;
+        self.samples = self.samples.wrapping_add(1);
+        let sample = f64::from(us);
+        if self.srtt_us == 0. {
+            self.srtt_us = sample;
+            self.variation_us = sample / 2.;
+        } else {
+            self.variation_us = 0.75 * self.variation_us + 0.25 * (sample - self.srtt_us).abs();
+            self.srtt_us = 0.75 * self.srtt_us + 0.25 * sample;
+        }
+    }
+    // The RTO estimator is intentionally slower than the routing signal.
+    fn route_us(&self) -> Option<u32> {
+        match self.samples {
+            0 => None,
+            1 | 2 => Some(self.recent[0]),
+            _ => {
+                let mut samples = self.recent;
+                samples.sort_unstable();
+                Some(samples[1])
+            }
+        }
+    }
+
+    fn deadline(&self, losses: u32) -> Duration {
+        if self.srtt_us == 0. {
+            return Duration::from_secs(2);
+        }
+        // Give a suddenly congested path more time on the final probe.
+        let floor = if losses >= 2 { 600_000. } else { 250_000. };
+        Duration::from_micros(
+            (self.srtt_us + 4. * self.variation_us).clamp(floor, 3_000_000.) as u64,
+        )
+    }
+}
+
 #[derive(Debug)]
 enum PingResponse {
     Pong(u128),
@@ -34,6 +80,7 @@ struct PingIntervalController {
     loss_counter: Arc<AtomicU32>,
 
     interval: Interval,
+    period: Duration,
     max_interval: Duration,
 
     logic_time: u64,
@@ -61,17 +108,37 @@ impl std::fmt::Debug for PingIntervalController {
 }
 
 impl PingIntervalController {
+    #[cfg(test)]
     fn new(
         throughput: Arc<Throughput>,
         loss_counter: Arc<AtomicU32>,
         max_interval: Duration,
     ) -> Self {
+        Self::with_period(
+            throughput,
+            loss_counter,
+            max_interval,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn with_period(
+        throughput: Arc<Throughput>,
+        loss_counter: Arc<AtomicU32>,
+        max_interval: Duration,
+        period: Duration,
+    ) -> Self {
         let last_throughput = (*throughput).clone();
+        #[allow(unused_mut)]
+        let mut timer = interval(period);
+        #[cfg(not(any(test, target_os = "wasi")))]
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         Self {
             throughput,
             loss_counter,
-            interval: interval(Duration::from_secs(1)),
+            interval: timer,
+            period,
             max_interval,
             logic_time: 0,
             last_send_logic_time: 0,
@@ -107,7 +174,12 @@ impl PingIntervalController {
         self.last_throughput = (*self.throughput).clone();
 
         let send_interval = Duration::from_secs(1 << self.backoff_idx).min(self.max_interval);
-        if Duration::from_secs(self.logic_time - self.last_send_logic_time) < send_interval {
+        if self.last_send_logic_time != 0
+            && self
+                .period
+                .mul_f64((self.logic_time - self.last_send_logic_time) as f64)
+                < send_interval
+        {
             return false;
         }
 
@@ -125,6 +197,8 @@ impl PingIntervalController {
 
 pub struct PeerConnPinger {
     pub(super) fast_ping: Arc<AtomicBool>,
+    pub(super) selected: Arc<AtomicBool>,
+    pub(super) conn_id: uuid::Uuid,
     my_peer_id: PeerId,
     peer_id: PeerId,
     sink: MpscTunnelSender,
@@ -136,6 +210,16 @@ pub struct PeerConnPinger {
     network_name: String,
     liveness: PeerConnLiveness,
     max_interval: Duration,
+}
+
+impl Drop for PeerConnPinger {
+    fn drop(&mut self) {
+        crate::peers::link_policy::remove_conn_metric((
+            self.my_peer_id,
+            self.peer_id,
+            self.conn_id,
+        ));
+    }
 }
 
 impl std::fmt::Debug for PeerConnPinger {
@@ -165,6 +249,8 @@ impl PeerConnPinger {
         Self {
             my_peer_id,
             fast_ping: Arc::new(AtomicBool::new(false)),
+            selected: Arc::new(AtomicBool::new(false)),
+            conn_id: uuid::Uuid::nil(),
             peer_id,
             sink,
             latency_stats,
@@ -189,6 +275,7 @@ impl PeerConnPinger {
         receiver: &mut broadcast::Receiver<ZCPacket>,
         seq: u32,
         liveness_token: Option<u8>,
+        deadline: Duration,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
         // should add seq here. so latency can be calculated more accurately
@@ -199,13 +286,11 @@ impl PeerConnPinger {
         // never reaches the loss counter, the connection is never closed, and
         // the manual connector keeps treating the stale client URL as alive,
         // so it never reconnects until the process is restarted.
-        match timeout(Duration::from_secs(2), self.sink.send(req)).await {
+        match timeout(deadline, self.sink.send(req)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
-                return Err(Error::WaitRespError(
-                    "send ping timeout".to_owned(),
-                ));
+                return Err(Error::WaitRespError("send ping timeout".to_owned()));
             }
         }
         self.context.record_control_tx(&self.network_name, req_len);
@@ -215,7 +300,7 @@ impl PeerConnPinger {
                 match receiver.recv().await {
                     Ok(p) => {
                         let payload = p.payload();
-                        let Ok(seq_buf) = payload[0..4].try_into() else {
+                        let Some(seq_buf) = payload.get(..4).and_then(|v| v.try_into().ok()) else {
                             tracing::debug!("pingpong recv invalid packet, continue");
                             continue;
                         };
@@ -234,7 +319,7 @@ impl PeerConnPinger {
             }
             Ok(())
         };
-        let resp = timeout(Duration::from_secs(2), async {
+        let resp = timeout(deadline.saturating_sub(now.elapsed()), async {
             if let Some(token) = liveness_token {
                 tokio::select! {
                     ret = wait_for_pong => ret.map(|()| PingResponse::Pong(now.elapsed().as_micros())),
@@ -264,22 +349,36 @@ impl PeerConnPinger {
 
         // one with 1% precision
         let loss_rate_stats_1 = WindowLatency::new(100);
-        // disconnect the connection if lost 5 pingpong consecutively
+        // Allow more initial probes until we have measured the path.
         let loss_counter = Arc::new(AtomicU32::new(0));
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
         let mut controller_tasks = JoinSet::new();
         let throughput = self.throughput_stats.clone();
         let controller_loss_counter = loss_counter.clone();
-        let max_interval = self.max_interval;
+        let max_interval = self.max_interval.min(Duration::from_millis(500));
         let fast_ping = self.fast_ping.clone();
         controller_tasks.spawn(async move {
-            let mut controller =
-                PingIntervalController::new(throughput, controller_loss_counter, max_interval);
+            let period = Duration::from_millis(250);
+            let mut controller = PingIntervalController::with_period(
+                throughput,
+                controller_loss_counter,
+                max_interval,
+                period,
+            );
             loop {
                 controller.tick().await;
-                controller.max_interval = if fast_ping.load(Ordering::Relaxed) {
-                    Duration::from_secs(1)
+                let busy = controller
+                    .throughput
+                    .tx_bytes()
+                    .saturating_sub(controller.last_throughput.tx_bytes())
+                    + controller
+                        .throughput
+                        .rx_bytes()
+                        .saturating_sub(controller.last_throughput.rx_bytes())
+                    >= 4096;
+                controller.max_interval = if busy || fast_ping.load(Ordering::Relaxed) {
+                    period
                 } else {
                     max_interval
                 };
@@ -294,7 +393,17 @@ impl PeerConnPinger {
         });
 
         let mut req_seq = 0u32;
-        while trigger_receiver.recv().await.is_some() {
+        let mut rtt = ProbeRtt::default();
+        loop {
+            let losses = loss_counter.load(Ordering::Relaxed);
+            if losses == 0 {
+                if trigger_receiver.recv().await.is_none() {
+                    break;
+                }
+            } else {
+                crate::foundation::time::sleep(Duration::from_millis(200)).await;
+                let _ = trigger_receiver.try_recv();
+            }
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
                 req_seq,
@@ -306,7 +415,7 @@ impl PeerConnPinger {
                 .flatten();
             let mut receiver = self.ctrl_sender.subscribe();
             let ret = self
-                .do_pingpong_once(&mut receiver, req_seq, liveness_token)
+                .do_pingpong_once(&mut receiver, req_seq, liveness_token, rtt.deadline(losses))
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
@@ -314,7 +423,8 @@ impl PeerConnPinger {
                 // A liveness echo proves reachability, not prompt delivery of a
                 // queued packet. Only a matching Pong supplies an RTT sample.
                 if let PingResponse::Pong(lat) = response {
-                    self.latency_stats.record_latency(*lat as u32);
+                    rtt.observe(*lat);
+                    self.latency_stats.record_latency((*lat).max(1) as u32);
                 }
                 if let Some(token) = liveness_token {
                     self.liveness.finish_probe(token);
@@ -330,17 +440,27 @@ impl PeerConnPinger {
 
             // Publish the measured direct-link metrics for the decentralized
             // RoutePeerInfo flood (peer-center replacement for cost inputs).
-            let latency_ms: i32 =
-                (self.latency_stats.get_latency_us::<u32>() / 1000) as i32;
+            let selected = self.selected.load(Ordering::Relaxed);
             let mut loss_perm = (loss_rate_1 * 1000.0).clamp(0.0, 1000.0) as u32;
             // Fold in data-plane congestion observed since the last round: a
             // full per-connection queue is a signal for the SPF cost model to
             // route around this link, and it is invisible in pong loss.
-            let congestion = crate::peers::link_policy::take_tx_congestion(self.peer_id);
+            let congestion = if selected {
+                crate::peers::link_policy::take_tx_congestion(self.peer_id)
+            } else {
+                0
+            };
             if congestion > 0 {
                 loss_perm = loss_perm.max((congestion.min(50) * 20) as u32).min(1000);
             }
-            crate::peers::link_policy::set_conn_metric(self.peer_id, latency_ms, loss_perm);
+            if let Some(us) = rtt.route_us() {
+                crate::peers::link_policy::set_conn_metric(
+                    (my_node_id, self.peer_id, self.conn_id),
+                    selected,
+                    us,
+                    loss_perm,
+                );
+            }
 
             tracing::trace!(
                 ?ret,
@@ -356,7 +476,7 @@ impl PeerConnPinger {
                 my_node_id
             );
 
-            if loss_counter.load(Ordering::Relaxed) >= 5 {
+            if loss_counter.load(Ordering::Relaxed) >= if rtt.srtt_us == 0. { 5 } else { 3 } {
                 tracing::warn!(
                     ?ret,
                     ?self,
@@ -424,7 +544,7 @@ mod tests {
             PeerConnLiveness::new(),
             Duration::from_secs(1),
         );
-        let probe = pinger.do_pingpong_once(&mut receiver, 1, None);
+        let probe = pinger.do_pingpong_once(&mut receiver, 1, None, Duration::from_secs(2));
         tokio::pin!(probe);
         assert!(
             timeout(Duration::from_millis(50), &mut probe)
@@ -504,6 +624,64 @@ mod tests {
             controller.tick().await;
             assert!(controller.should_send_ping());
         }
+    }
+
+    #[test]
+    fn microsecond_route_sample_ignores_one_spike_and_tracks_a_real_step() {
+        let mut p = ProbeRtt::default();
+        assert_eq!(p.route_us(), None);
+        for (sample, expected) in [
+            (212, 212),
+            (213, 212),
+            (215, 213),
+            (8000, 215),
+            (214, 215),
+            (327, 327),
+            (329, 327),
+            (330, 329),
+        ] {
+            p.observe(sample);
+            assert_eq!(p.route_us(), Some(expected));
+        }
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn active_probe_tracks_quarter_second_ticks() {
+        let period = Duration::from_millis(250);
+        let mut controller = PingIntervalController::with_period(
+            Arc::new(Throughput::new()),
+            Arc::new(AtomicU32::new(0)),
+            period,
+            period,
+        );
+        for _ in 0..8 {
+            controller.tick().await;
+            assert!(controller.should_send_ping());
+            assert!(!controller.should_send_ping());
+        }
+        controller.max_interval = Duration::from_millis(500);
+        controller.tick().await;
+        assert!(!controller.should_send_ping());
+        controller.tick().await;
+        assert!(controller.should_send_ping());
+    }
+
+    #[test]
+    fn probe_deadline_adapts_to_latency_and_jitter() {
+        let mut probe = ProbeRtt::default();
+        assert_eq!(probe.deadline(0), Duration::from_secs(2));
+        for _ in 0..10 {
+            probe.observe(12_000);
+        }
+        assert_eq!(probe.deadline(0), Duration::from_millis(250));
+        assert!(probe.deadline(2) > probe.deadline(0));
+        probe.observe(600_000);
+        assert!(probe.deadline(0) > Duration::from_millis(600));
+        for _ in 0..10 {
+            probe.observe(15_000);
+        }
+        assert_eq!(probe.deadline(0), Duration::from_millis(250));
     }
 
     #[tokio::test(flavor = "current_thread")]

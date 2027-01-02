@@ -1378,6 +1378,12 @@ impl PeerManagerCore {
     }
 
     /// Policy used for locally originated VPN data, including controller settings.
+    pub fn route_sync_health(&self) -> Option<serde_json::Value> {
+        self.route_algo_inst
+            .ospf_route()
+            .map(|route| route.sync_health())
+    }
+
     pub fn uses_cost_routes(&self) -> bool {
         matches!(
             forwarding_policy(self.context.packet_policy(), PacketType::Data as u8, false),
@@ -4034,7 +4040,7 @@ pub(crate) async fn send_msg_internal(
                 }
             } else {
                 relay_peer_map
-                    .send_msg(msg, dst_peer_id, gateway_policy)
+                    .send_msg_via(msg, dst_peer_id, gateway_policy, Some(gateway))
                     .await
             }
         } else if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
@@ -4103,6 +4109,11 @@ async fn resolve_loop_free_gateway(
             && usable(gateway)
         {
             return Some((gateway, policy));
+        }
+        if let Some(hop) = peers.alternate_hop(dst_peer_id, policy.clone())
+            && usable(hop)
+        {
+            return Some((hop, policy));
         }
         // The original `get_gateway_peer_id` also lets a directly connected
         // destination answer for the LeastHop policy; keep that as a fallback
@@ -4760,6 +4771,165 @@ mod tests {
                     assert_eq!(data, packet);
                 }
             }
+        }
+        for peer in peers {
+            peer.clear_resources().await;
+        }
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_diamond_delivers_numbered_udp_during_handoffs() {
+        let v4 = |n| Ipv4Addr::new(10, 95, 1, n);
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for n in 1..=4 {
+            let mut runtime = portable_runtime_config("live-handoff");
+            runtime.core.routes.ipv4 = Some(IpPrefix::new(v4(n).into(), 24).unwrap());
+            let (tx, rx) = host_packet_channel();
+            let peer = PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(runtime), tx,
+            ).unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(rx);
+        }
+        for (i, j) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+            let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (a, b) = tokio::join!(
+                peers[i].add_client_tunnel(client),
+                peers[j].add_tunnel_as_server(server)
+            );
+            a.unwrap();
+            b.unwrap();
+        }
+        let src = &peers[0];
+        let route = src.route_algo_inst.ospf_route().unwrap();
+        let dst = peers[3].my_peer_id();
+        let ip = IpAddr::V4(v4(4));
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while route.fail_primary_for_test(dst, src.uses_cost_routes(), false).is_none()
+                || peers[3].get_msg_dst_peer(&v4(1).into()).await.0 != [src.my_peer_id()]
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("diamond did not converge");
+        // Drain concurrently just like the host NIC. Its 128-slot queue
+        // is deliberately smaller than this transfer.
+        let mut rx = receivers.pop().unwrap();
+        let receive = tokio::spawn(async move {
+            let mut seen = [false; 192];
+            tokio::time::timeout(Duration::from_secs(6), async {
+                for _ in 0..192 {
+                    let packet = rx.recv().await.unwrap();
+                    let seq = packet.payload()[28] as usize;
+                    assert!(!seen[seq], "duplicate datagram {seq}");
+                    seen[seq] = true;
+                    assert_eq!(packet.payload()[8], 63);
+                }
+            }).await.unwrap_or_else(|_| panic!("received {}/192 datagrams", seen.iter().filter(|&&ok| ok).count()));
+            assert!(seen.into_iter().all(|ok| ok));
+        });
+        let mut used = std::collections::HashSet::new();
+        for seq in 0..192u8 {
+            if seq % 16 == 0 {
+                used.insert(route.fail_primary_for_test(dst, src.uses_cost_routes(), seq % 32 != 0).unwrap());
+            }
+            let mut bytes = [0u8; 128];
+            bytes[0] = 0x45;
+            bytes[3] = 128;
+            bytes[8] = 64;
+            bytes[9] = 17;
+            bytes[12..16].copy_from_slice(&v4(1).octets());
+            bytes[20..26].copy_from_slice(&[0x12, 0x34, 0x12, 0x35, 0, 108]);
+            bytes[28] = seq;
+            set_packet_destination(&mut bytes, ip);
+            src.send_msg_by_ip(ZCPacket::new_with_payload(&bytes), ip, true).await.unwrap();
+            if seq % 8 == 7 { tokio::task::yield_now().await; }
+        }
+        assert_eq!(used.len(), 2);
+        for hop in used {
+            assert!(crate::peers::link_policy::forwarded_bytes(hop, dst) >= 16 * 128);
+        }
+        receive.await.unwrap();
+        for peer in peers { peer.clear_resources().await; }
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn five_hop_sync_recovers_after_bridge_reconnect() {
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        let ip = |n| IpAddr::V4(Ipv4Addr::new(10, 94, 1, n));
+        for n in 1..=6 {
+            let mut runtime = portable_runtime_config("five-hop-sync");
+            runtime.core.routes.ipv4 = Some(IpPrefix::new(ip(n), 24).unwrap());
+            let (tx, rx) = host_packet_channel();
+            let peer =
+                PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), tx)
+                    .unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(rx);
+        }
+        let connect = |i: usize| {
+            let a = &peers[i];
+            let b = &peers[i + 1];
+            async move {
+                let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+                let (a, b) =
+                    tokio::join!(a.add_client_tunnel(client), b.add_tunnel_as_server(server));
+                a.unwrap();
+                b.unwrap();
+            }
+        };
+        let wait = |up| {
+            let first = &peers[0];
+            let last = &peers[5];
+            async move {
+                let start = std::time::Instant::now();
+                tokio::time::timeout(Duration::from_secs(6), async {
+                    loop {
+                        let forward = first.get_msg_dst_peer(&ip(6)).await.0 == [last.my_peer_id()];
+                        let back = last.get_msg_dst_peer(&ip(1)).await.0 == [first.my_peer_id()];
+                        if forward == up && back == up {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("five-hop route failed to converge in both directions");
+                println!("five-hop up={up} elapsed={:?}", start.elapsed());
+            }
+        };
+        for i in 0..5 {
+            connect(i).await;
+        }
+        wait(true).await;
+        // Age out the same middle node at both ends while all five tunnels
+        // stay up. Wait for actual removal before testing automatic refill.
+        for _ in 0..2 {
+            let first = peers[0].route_algo_inst.ospf_route().unwrap();
+            let last = peers[5].route_algo_inst.ospf_route().unwrap();
+            let middle = peers[2].my_peer_id();
+            let started = std::time::Instant::now();
+            tokio::join!(
+                first.expire_route_for_test(middle),
+                last.expire_route_for_test(middle)
+            );
+            wait(true).await;
+            println!("five-hop expiry recovery elapsed={:?}", started.elapsed());
+        }
+        for _ in 0..3 {
+            peers[2]
+                .get_peer_map()
+                .close_peer(peers[3].my_peer_id())
+                .await
+                .unwrap();
+            wait(false).await;
+            connect(2).await;
+            wait(true).await;
         }
         for peer in peers {
             peer.clear_resources().await;

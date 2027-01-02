@@ -26,6 +26,8 @@ message TrustedCredentialPubkeyProof {
 message DirectConnMetric {
   uint32 latency_ms = 1;
   uint32 loss_perm = 2;
+  // Filtered RTT. Zero means the advertiser only supports milliseconds.
+  uint32 latency_us = 3;
 }
 
 message RoutePeerInfo {
@@ -70,9 +72,13 @@ message RoutePeerInfo {
   map<uint32, DirectConnMetric> direct_conn_metrics = 26;
   double bandwidth_up_mbps = 27;
   double bandwidth_down_mbps = 28;
+  uint64 boot_epoch = 29;
+  uint32 metric_sequence = 30;
+  uint32 metadata_sequence = 31;
 }
 
 message PeerIdVersion {
+  uint64 boot_epoch = 3;
   uint32 peer_id = 1;
   uint32 version = 2;
 }
@@ -138,6 +144,9 @@ message WithdrawnPeerInfo {
   // Origin-declared tombstones are authoritative and live much longer than
   // neighbour-declared ones (link flap must not fence a live peer forever).
   bool by_origin = 4;
+  uint64 boot_epoch = 5;
+  // Remaining lifetime at the last relay. Zero denotes legacy senders.
+  uint32 remaining_secs = 6;
 }
 
 // LSDB header summary (OSPF DBD analog): one entry per known peer. Receivers
@@ -145,12 +154,25 @@ message WithdrawnPeerInfo {
 // which makes route database desynchronization self-healing within one sync
 // round instead of depending on fragile heuristics.
 message RouteInfoSummaryEntry {
+  uint64 boot_epoch = 4;
   uint32 peer_id = 1;
   uint32 peer_info_version = 2;
   uint32 conn_info_version = 3;
 }
 
+// The presence of this envelope negotiates incremental synchronization.
+// A zero mask omits the summary. An all-ones mask describes every bucket.
+message RouteExchange {
+  fixed64 covered = 1;
+  repeated fixed64 digest = 2;
+  fixed64 request = 3;
+  repeated uint32 repair_ids = 4;
+  uint64 sender_epoch = 5;
+  uint64 session_generation = 6;
+}
+
 message SyncRouteInfoRequest {
+  RouteExchange exchange = 10;
   uint32 my_peer_id = 1;
   uint64 my_session_id = 2;
   bool is_initiator = 3;
@@ -173,6 +195,7 @@ enum SyncRouteInfoError {
 }
 
 message SyncRouteInfoResponse {
+  RouteExchange exchange = 8;
   bool is_initiator = 1;
   uint64 session_id = 2;
   optional SyncRouteInfoError error = 3;

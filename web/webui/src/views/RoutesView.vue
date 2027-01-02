@@ -30,12 +30,27 @@
       </v-card>
     </div>
 
+    <v-card v-if="health.length" class="routes-table-card mb-4">
+      <div class="routes-table-head">
+        <span>路由同步</span>
+        <span class="routes-table-count">{{ filteredHealth.length }} 个在线实例 · {{ unhealthy }} 个待恢复</span>
+      </div>
+      <DokTable :headers="syncHeaders" :items="filteredHealth" item-value="key" :items-per-page="10" hover>
+        <template #item.state="{ item }">
+          <v-chip size="small" :color="item.problem ? 'warning' : item.sessions ? 'success' : 'default'">{{ item.state }}</v-chip>
+        </template>
+        <template #item.time="{ item }">{{ item.time == null ? '—' : item.time.toFixed(2) + ' ms' }}</template>
+        <template #no-data><div class="routes-empty">该网络暂无同步数据</div></template>
+      </DokTable>
+      <div class="sync-note">本地收敛耗时从路由更新排队到转发表生效。修复、重试、重建和切换次数自本次 Core 启动起累计。</div>
+    </v-card>
+
     <v-card class="routes-table-card">
       <DokTable
         :headers="ospfHeaders"
         :items="filteredRows"
         :loading="loading"
-        item-value="peer_id"
+        item-value="routeKey"
         :items-per-page="20"
         hover
       >
@@ -44,7 +59,7 @@
         <template #item.ipv4="{ item }"><span class="num">{{ item.ipv4 || '-' }}</span></template>
         <template #item.next_hop_peer_id="{ item }">
           <div class="nexthop-stack">
-            <span>{{ nextHopName(item.next_hop_peer_id) }}</span>
+            <span>{{ nextHopName(item.next_hop_peer_id, item.network) }}</span>
             <span class="peer-id">{{ item.next_hop_peer_id }}</span>
           </div>
         </template>
@@ -55,7 +70,7 @@
           </div>
         </template>
         <template #item.path_latency="{ item }">
-          <span class="num">{{ item.path_latency != null ? item.path_latency.toFixed(2) + ' ms' : '-' }}</span>
+          <span class="num">{{ formatRtt(item.path_latency) }}</span>
         </template>
         <template #item.status><span class="route-ok">可达</span></template>
         <template #no-data><div class="routes-empty">暂无路由数据</div></template>
@@ -95,6 +110,7 @@
 </template>
 
 <script setup>
+import { formatRtt } from '@/utils/rtt'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '@/api'
 import DokTable from '@/components/DokTable.vue'
@@ -102,20 +118,39 @@ import DokTable from '@/components/DokTable.vue'
 const boardMode = ref(false)
 const loading = ref(false)
 const rows = ref([])
+const health = ref([])
+const syncHeaders = [
+  ['网络', 'network'], ['节点', 'hostname'], ['状态', 'state'], ['主会话 / 全部', 'peers'],
+  ['缺失节点', 'missing'], ['本地收敛', 'time'], ['修复', 'repairs'], ['重试', 'retries'],
+  ['会话重建', 'resets'], ['备用切换', 'failovers'],
+].map(([title, key]) => ({ title, key }))
+const filteredHealth = computed(() => health.value
+  .filter(item => networkFilter.value === '全部网络' || item.network === networkFilter.value)
+  .map(({ network, hostname, peer_id, sync }) => {
+    const problem = Boolean(sync.degraded || sync.missing)
+    return {
+      ...sync, network, hostname: hostname || String(peer_id), key: network + '/' + peer_id, problem,
+      peers: sync.primary + ' / ' + sync.sessions,
+      time: sync.convergence_us ? sync.convergence_us / 1000 : null,
+      state: sync.degraded ? '重试中' : sync.missing ? '补齐中' : sync.sessions ? '正常' : '无邻居',
+    }
+  }).sort((a, b) => Number(b.problem) - Number(a.problem)))
+const unhealthy = computed(() => filteredHealth.value.filter(item => item.problem).length)
 const staticRoutes = ref([])
 const networkFilter = ref('全部网络')
 const dialog = ref(false)
 const form = ref({ dest_cidr: '', next_hop_peer_id: null, metric: 100, note: '' })
 
-const ospfHeaders = [
+const ospfHeaders = computed(() => [
   { title: '网络', key: 'network' },
-  { title: '主机名', key: 'hostname' },
+  ...(boardMode.value ? [{ title: '来源节点', key: 'source_hostname' }] : []),
+  { title: '目的节点', key: 'hostname' },
   { title: 'IPv4', key: 'ipv4' },
   { title: '下一跳', key: 'next_hop_peer_id' },
   { title: '成本', key: 'cost' },
-  { title: '延迟', key: 'path_latency' },
+  { title: '估算 RTT', key: 'path_latency' },
   { title: '状态', key: 'status', sortable: false },
-]
+])
 const staticHeaders = [
   { title: '目标网段', key: 'dest_cidr' },
   { title: '下一跳', key: 'next_hop_peer_id' },
@@ -125,7 +160,7 @@ const staticHeaders = [
   { title: '操作', key: 'actions', sortable: false },
 ]
 
-const networkOptions = computed(() => ['全部网络', ...new Set(rows.value.map((row) => row.network).filter(Boolean))])
+const networkOptions = computed(() => ['全部网络', ...new Set([...rows.value, ...health.value].map(row => row.network).filter(Boolean))])
 const filteredRows = computed(() => {
   if (networkFilter.value === '全部网络') return rows.value
   return rows.value.filter((row) => row.network === networkFilter.value)
@@ -140,8 +175,8 @@ const maxCost = computed(() => {
   return costs.length ? Math.max(...costs) : '-'
 })
 
-function nextHopName(peerId) {
-  const match = rows.value.find((row) => row.peer_id === peerId)
+function nextHopName(peerId, network) {
+  const match = rows.value.find((row) => row.peer_id === peerId && (!network || row.network === network))
   return match?.hostname || String(peerId)
 }
 
@@ -156,16 +191,21 @@ async function load() {
   loading.value = true
   try {
     const board = await api.boardRoutes()
-    if (board && Array.isArray(board.routes) && board.routes.length) {
+    health.value = Array.isArray(board?.health) ? board.health : []
+    if (board && Array.isArray(board.routes) && (board.routes.length || Array.isArray(board.health))) {
       boardMode.value = true
-      rows.value = board.routes
+      rows.value = board.routes.map(row => ({
+        ...row, routeKey: JSON.stringify([row.network, row.source_peer_id, row.peer_id]),
+        source_hostname: row.source_hostname || row.source_peer_id || '-',
+      }))
       staticRoutes.value = []
       return
     }
     boardMode.value = false
     const data = await api.routes()
     staticRoutes.value = data.static || []
-    rows.value = (data.ospf?.instances || []).flatMap((instance) => instance.routes || [])
+    rows.value = (data.ospf?.instances || []).flatMap((instance, index) =>
+      (instance.routes || []).map(row => ({ ...row, routeKey: index + '/' + row.peer_id })))
   } catch {
     // keep the previous rows on transient errors
   } finally {
@@ -195,12 +235,13 @@ async function remove(item) {
 }
 
 let timer = null
-onMounted(() => { load(); timer = setInterval(load, 10000) })
+onMounted(() => { load(); timer = setInterval(() => { if (!document.hidden && !loading.value) load() }, 2000) })
 onBeforeUnmount(() => { if (timer) clearInterval(timer) })
 </script>
 
 <style scoped>
 .routes-page { width: 100%; }
+.sync-note { padding: 10px 18px; color: rgba(var(--v-theme-on-surface), .68); font-size: 12px; }
 .routes-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
 .routes-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .routes-filter { width: 190px; }

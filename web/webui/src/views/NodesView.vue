@@ -273,7 +273,7 @@
                           <span v-else>-</span>
                         </td>
                         <td class="mono">{{ row.remote }}</td>
-                        <td>{{ row.latency != null ? row.latency.toFixed(2) + ' ms' : '-' }}</td>
+                        <td>{{ formatRtt(row.latency) }}</td>
                         <td>{{ row.loss != null ? row.loss.toFixed(2) + ' %' : '-' }}</td>
                         <td>{{ row.transportLoss != null ? row.transportLoss.toFixed(2) + ' %' : '-' }}</td>
                         <td>{{ row.capacity ? row.capacity.toFixed(0) + ' Mbps' : '未测量' }}</td>
@@ -420,6 +420,7 @@
   </template>
 
 <script setup>
+import { formatRtt } from '@/utils/rtt'
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { api } from '@/api'

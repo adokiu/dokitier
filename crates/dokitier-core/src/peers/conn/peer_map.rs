@@ -281,6 +281,10 @@ impl PeerMap {
         None
     }
 
+    pub(crate) fn alternate_hop(&self, dst: PeerId, policy: NextHopPolicy) -> Option<PeerId> {
+        self.routes.load().iter().find_map(|route| route.alternate_hop(dst, policy.clone()))
+    }
+
     pub async fn list_peers_own_foreign_network(
         &self,
         network_identity: &NetworkIdentity,
@@ -508,7 +512,7 @@ impl Drop for PeerMap {
 }
 
 /// Aggregates the directly-connected peers of several peer maps into the
-/// peer-center reporting format, keeping the lowest observed latency per peer.
+/// peer-center reporting format, preferring the active tunnel and falling back to measured RTTs.
 pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForGlobalMap {
     let mut peers = BTreeSet::new();
     for peer_map in peer_maps {
@@ -518,21 +522,27 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
     let mut ret = PeerInfoForGlobalMap::default();
     for peer in peers {
         let mut conns = None;
+        let mut selected = None;
         for peer_map in peer_maps {
             if let Some(found) = peer_map.list_peer_conns(peer).await {
+                selected = peer_map.get_peer_default_conn_id(peer).await.map(|id| id.to_string());
                 conns = Some(found);
                 break;
             }
         }
         let conns: Vec<_> = conns.into_iter().flatten().collect();
-        let Some(min_lat) = min_measured_latency_us(
-            conns
-                .iter()
-                .map(|conn| conn.stats.as_ref().map(|s| s.latency_us).unwrap_or(0)),
-        ) else {
+        let preferred = conns.iter().find(|conn| selected.as_ref() == Some(&conn.conn_id));
+        let measured = preferred.and_then(|conn| conn.stats.as_ref())
+            .map(|stats| stats.latency_us).filter(|us| *us > 0)
+            .or_else(|| min_measured_latency_us(
+                conns.iter().filter_map(|conn| conn.stats.as_ref().map(|s| s.latency_us))
+            ));
+        let Some(min_lat) = measured else {
             continue;
         };
-        let mut loss_rate = if conns.is_empty() {
+        let mut loss_rate = if let Some(conn) = preferred {
+            conn.loss_rate
+        } else if conns.is_empty() {
             0.0
         } else {
             conns.iter().map(|conn| conn.loss_rate).sum::<f32>() / conns.len() as f32
@@ -645,7 +655,7 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
         ret.direct_peers.insert(
             peer,
             DirectConnectedPeerInfo {
-                latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
+                latency_ms: std::cmp::max(1, ((min_lat + 500) / 1000) as i32),
                 loss_rate,
                 // Rates are rounded to 1 Mbps so the peer-center digest stays
                 // stable under sub-Mbps jitter (fewer global-map refetches).

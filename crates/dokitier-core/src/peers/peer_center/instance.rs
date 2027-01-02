@@ -452,7 +452,7 @@ impl PeerCenterInstance {
             ) -> Option<(i32, f32)> {
                 let info = self.peer_mgr.get_peer_route_info(owner)?;
                 let metric = info.direct_conn_metrics.get(&neighbor)?;
-                Some((metric.latency_ms as i32, metric.loss_perm as f32 / 1000.0))
+                Some((metric.latency_ms as i32, metric.loss_perm as f32 / 10.0))
             }
 
             fn directed_info(&self, src: PeerId, dst: PeerId) -> Option<(i32, f32)> {
@@ -471,7 +471,7 @@ impl PeerCenterInstance {
                             .map
                             .get(&first)
                             .and_then(|first_peer_info| first_peer_info.direct_peers.get(&second))
-                            .map(|info| (info.latency_ms, info.loss_rate))
+                            .map(|info| (info.latency_ms, info.loss_rate * 100.0))
                     })
             }
         }
